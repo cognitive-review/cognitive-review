@@ -1,1 +1,2 @@
-export const databasePackage = '@cognitive-review/database';
+export * from './client.js';
+export * from './schema/index.js';

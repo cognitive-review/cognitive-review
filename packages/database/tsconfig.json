@@ -1,5 +1,5 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": { "module": "ESNext", "noEmit": true },
-  "include": ["src"]
+  "include": ["src", "drizzle.config.ts"]
 }
