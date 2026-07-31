@@ -1,5 +1,7 @@
 import { NestFactory } from '@nestjs/core';
+import type { ConfigType } from '@nestjs/config';
 import { AppModule } from './app.module';
+import applicationConfig from './configuration/namespaces/application.config';
 import { JsonLogger } from './logging/json-logger';
 import { createRequestLoggingMiddleware } from './logging/request-logging.middleware';
 
@@ -17,8 +19,10 @@ async function bootstrap() {
   app.setGlobalPrefix('api');
   app.enableShutdownHooks();
 
-  const port = Number(process.env.PORT ?? 3000);
-  await app.listen(port);
+  const configuration = app.get<ConfigType<typeof applicationConfig>>(
+    applicationConfig.KEY,
+  );
+  await app.listen(configuration.port);
 }
 
 void bootstrap().catch((error: unknown) => {

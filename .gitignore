@@ -12,6 +12,7 @@ coverage/
 .DS_Store
 *.log
 pnpm-debug.log*
+package-lock.json
 
 .idea/
 .vscode/*

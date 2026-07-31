@@ -29,6 +29,8 @@ describe('runtime environment configuration', () => {
     });
 
     expect(configuration).toEqual({
+      nodeEnvironment: 'development',
+      port: 3000,
       databaseUrl:
         'postgresql://postgres:postgres@localhost:5432/cognitive_review',
       appUrl: 'http://localhost:3000',
@@ -82,6 +84,8 @@ describe('runtime environment configuration', () => {
       ...commonEnvironment(),
       DEPLOYMENT_MODE: 'self_hosted',
       OPENROUTER_API_KEY: 'sk-or-self-hosted',
+      NODE_ENV: 'production',
+      PORT: '43123',
       DEFAULT_OPENROUTER_MODEL: 'openai/gpt-5',
       MAX_DIFF_CHARACTERS: '1000',
       MAX_FILES: '12',
@@ -89,6 +93,8 @@ describe('runtime environment configuration', () => {
     });
 
     expect(configuration.defaultOpenRouterModel).toBe('openai/gpt-5');
+    expect(configuration.nodeEnvironment).toBe('production');
+    expect(configuration.port).toBe(43_123);
     expect(configuration.repositoryAnalysisLimits).toEqual({
       maxDiffCharacters: 1000,
       maxFiles: 12,
@@ -108,6 +114,19 @@ describe('runtime environment configuration', () => {
       expect(result.error.code).toBe('INVALID_RUNTIME_CONFIGURATION');
       expect(result.error.issues.map((issue) => issue.path)).toContain(
         'OPENROUTER_API_KEY',
+      );
+      expect(
+        result.error.issues.filter(
+          (issue) => issue.path === 'OPENROUTER_API_KEY',
+        ),
+      ).toEqual([
+        {
+          path: 'OPENROUTER_API_KEY',
+          message: 'OPENROUTER_API_KEY is required',
+        },
+      ]);
+      expect(result.error.message).toContain(
+        '[OPENROUTER_API_KEY] OPENROUTER_API_KEY is required',
       );
     }
   });
@@ -166,6 +185,9 @@ describe('runtime environment configuration', () => {
     ['APP_URL', 'not a URL'],
     ['GITHUB_APP_ID', 'not-a-number'],
     ['DEPLOYMENT_MODE', 'preview'],
+    ['NODE_ENV', 'preview'],
+    ['PORT', '0'],
+    ['PORT', '65536'],
     ['MAX_DIFF_CHARACTERS', '0'],
     ['MAX_FILES', '1.5'],
   ])('rejects an invalid %s boundary value', (name, value) => {

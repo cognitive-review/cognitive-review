@@ -21,7 +21,7 @@ export abstract class ConfigurationError extends Error {
   protected constructor(summary: string, issues: readonly ConfigurationIssue[]) {
     const safeIssues = issues.map((issue) => Object.freeze({ ...issue }));
     const details = safeIssues
-      .map((issue) => `${issue.path}: ${issue.message}`)
+      .map((issue) => `[${issue.path}] ${issue.message}`)
       .join('; ');
 
     super(details.length > 0 ? `${summary}: ${details}` : summary);

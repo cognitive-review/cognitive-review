@@ -43,8 +43,14 @@ pnpm dev
 ```
 
 The API validates all required environment variables before it starts. Fill in
-the GitHub App and OpenRouter values in `.env`; blank example values are
-intentionally rejected.
+the GitHub App and OpenRouter values in the ignored `.env` file; blank example
+values are intentionally rejected. `.env.example` is a public template and
+must never contain working credentials.
+
+The API uses NestJS configuration namespaces for application, database,
+session, GitHub, OpenRouter, and repository-analysis settings. Each consumer
+injects only its typed namespace. Zod validates the complete environment before
+NestJS creates application services.
 
 ## Local services
 

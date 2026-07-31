@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "build": "nest build",
-    "dev": "nest start --watch --env-file ../../.env",
+    "dev": "nest start --watch",
     "start": "node dist/main.js",
     "test": "jest",
     "typecheck": "tsc --noEmit"
@@ -13,6 +13,7 @@
     "@cognitive-review/config": "workspace:*",
     "@cognitive-review/database": "workspace:*",
     "@nestjs/common": "^11.1.6",
+    "@nestjs/config": "^4.0.4",
     "@nestjs/core": "^11.1.6",
     "@nestjs/platform-express": "^11.1.6",
     "reflect-metadata": "^0.2.2",

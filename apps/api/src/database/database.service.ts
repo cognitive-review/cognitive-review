@@ -8,18 +8,18 @@ import {
   type Database,
   type DatabaseConnection,
 } from '@cognitive-review/database';
-import type { RuntimeConfiguration } from '@cognitive-review/config/runtime';
-import { RUNTIME_CONFIGURATION } from '../configuration/runtime-configuration.module';
+import type { ConfigType } from '@nestjs/config';
+import databaseConfig from '../configuration/namespaces/database.config';
 
 @Injectable()
 export class DatabaseService implements OnApplicationShutdown {
   private readonly connection: DatabaseConnection;
 
   constructor(
-    @Inject(RUNTIME_CONFIGURATION)
-    configuration: RuntimeConfiguration,
+    @Inject(databaseConfig.KEY)
+    configuration: ConfigType<typeof databaseConfig>,
   ) {
-    this.connection = createDatabase(configuration.databaseUrl);
+    this.connection = createDatabase(configuration.url);
   }
 
   get db(): Database {

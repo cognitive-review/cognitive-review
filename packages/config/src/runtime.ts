@@ -16,9 +16,24 @@ const requiredString = (message: string) =>
   z.string().refine((value) => value.trim().length > 0, { message });
 
 const requiredSecret = (name: string, minimumLength = 1) =>
-  requiredString(`${name} is required`).refine(
-    (value) => value.length >= minimumLength,
-    `${name} must contain at least ${minimumLength} characters`,
+  z.preprocess(
+    (value) => (value === undefined || value === null ? '' : value),
+    z.string().superRefine((value, context) => {
+      if (value.trim().length === 0) {
+        context.addIssue({
+          code: 'custom',
+          message: `${name} is required`,
+        });
+        return;
+      }
+
+      if (value.length < minimumLength) {
+        context.addIssue({
+          code: 'custom',
+          message: `${name} must contain at least ${minimumLength} characters`,
+        });
+      }
+    }),
   );
 
 const optionalSecret = z.preprocess(
@@ -49,7 +64,10 @@ const githubPrivateKeySchema = requiredSecret('GITHUB_PRIVATE_KEY')
     'GITHUB_PRIVATE_KEY must be a PEM-encoded private key',
   );
 
-const positiveIntegerEnvironmentVariable = (defaultValue: number) =>
+const positiveIntegerEnvironmentVariable = (
+  defaultValue: number,
+  maximumValue = Number.MAX_SAFE_INTEGER,
+) =>
   z.preprocess(
     (value) => {
       if (value === undefined || value === '') {
@@ -66,11 +84,19 @@ const positiveIntegerEnvironmentVariable = (defaultValue: number) =>
       .number()
       .int()
       .positive()
-      .max(Number.MAX_SAFE_INTEGER)
+      .max(maximumValue)
       .default(defaultValue),
   );
 
+const nodeEnvironmentSchema = z.preprocess(
+  (value) =>
+    typeof value === 'string' && value.trim().length === 0 ? undefined : value,
+  z.enum(['development', 'test', 'production']).default('development'),
+);
+
 const commonRuntimeEnvironmentShape = {
+  NODE_ENV: nodeEnvironmentSchema,
+  PORT: positiveIntegerEnvironmentVariable(3000, 65_535),
   DATABASE_URL: databaseUrlSchema,
   APP_URL: appUrlSchema,
   SESSION_SECRET: requiredSecret('SESSION_SECRET', 32),
@@ -113,6 +139,8 @@ const selfHostedRuntimeEnvironmentSchema = z.object({
 });
 
 interface CommonRuntimeConfiguration {
+  readonly nodeEnvironment: 'development' | 'test' | 'production';
+  readonly port: number;
   readonly databaseUrl: string;
   readonly appUrl: string;
   readonly sessionSecret: string;
@@ -148,6 +176,8 @@ function toCommonRuntimeConfiguration(
     | z.output<typeof selfHostedRuntimeEnvironmentSchema>,
 ): CommonRuntimeConfiguration {
   return {
+    nodeEnvironment: environment.NODE_ENV,
+    port: environment.PORT,
     databaseUrl: environment.DATABASE_URL,
     appUrl: environment.APP_URL,
     sessionSecret: environment.SESSION_SECRET,
@@ -189,7 +219,7 @@ export const runtimeEnvironmentSchema = z
     };
   });
 
-export type RuntimeEnvironment = Record<string, string | undefined>;
+export type RuntimeEnvironment = Readonly<Record<string, unknown>>;
 
 export function safeParseRuntimeEnvironment(
   environment: RuntimeEnvironment,

@@ -92,4 +92,11 @@ describe('redactSensitiveData', () => {
     expect(redacted).not.toContain('123456789012345678901234567890123456');
     expect(redacted).not.toContain('exampleTokenValue');
   });
+
+  it('preserves actionable validation messages that name secret fields', () => {
+    const message =
+      'Invalid runtime configuration: [OPENROUTER_API_KEY] OPENROUTER_API_KEY is required';
+
+    expect(redactSensitiveText(message)).toBe(message);
+  });
 });
