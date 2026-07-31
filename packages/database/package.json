@@ -2,19 +2,41 @@
   "name": "@cognitive-review/database",
   "version": "0.0.0",
   "private": true,
-  "type": "module",
+  "type": "commonjs",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "migrations"
+  ],
   "exports": {
-    ".": "./src/index.ts",
-    "./schema": "./src/schema/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "require": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./schema": {
+      "types": "./dist/schema/index.d.ts",
+      "require": "./dist/schema/index.js",
+      "default": "./dist/schema/index.js"
+    }
+  },
+  "typesVersions": {
+    "*": {
+      "schema": [
+        "dist/schema/index.d.ts"
+      ]
+    }
   },
   "scripts": {
-    "build": "tsc --noEmit",
+    "build": "tsc --project tsconfig.build.json",
     "db:check": "drizzle-kit check",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
     "db:studio": "drizzle-kit studio",
-    "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "test": "vitest run && pnpm run verify:commonjs",
+    "typecheck": "tsc --noEmit",
+    "verify:commonjs": "pnpm run build && node --test ./scripts/verify-commonjs.cjs"
   },
   "dependencies": {
     "drizzle-orm": "^0.45.2",
