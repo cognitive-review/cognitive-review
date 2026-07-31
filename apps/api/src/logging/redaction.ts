@@ -120,7 +120,7 @@ function redactValue(
   }
 
   if (Buffer.isBuffer(value)) {
-    return `[Buffer ${value.length} bytes]`;
+    return `[Buffer ${String(value.length)} bytes]`;
   }
 
   seen.add(value);
@@ -134,10 +134,10 @@ function redactValue(
   const redacted: Record<string, unknown> = {};
 
   if (value instanceof Error) {
-    redacted.name = value.name;
-    redacted.message = redactSensitiveText(value.message);
-    if (value.stack) {
-      redacted.stack = redactSensitiveText(value.stack);
+    redacted['name'] = value.name;
+    redacted['message'] = redactSensitiveText(value.message);
+    if (value.stack !== undefined) {
+      redacted['stack'] = redactSensitiveText(value.stack);
     }
   }
 

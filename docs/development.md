@@ -52,15 +52,28 @@ session, GitHub, OpenRouter, and repository-analysis settings. Each consumer
 injects only its typed namespace. Zod validates the complete environment before
 NestJS creates application services.
 
+## Quality checks
+
+Run the same complete quality gate used by CI before opening a pull request:
+
+```bash
+pnpm quality
+```
+
+This checks formatting, runs type-aware ESLint with zero warnings allowed,
+type-checks every workspace package, runs all tests, and builds all deployable
+applications and reusable packages. Use `pnpm format` to apply the repository's
+Prettier rules locally.
+
 ## Local services
 
-| Service | Address | Purpose |
-| --- | --- | --- |
-| Web | `http://localhost:5173` | React/Vite application |
-| API | `http://localhost:3000` | NestJS API |
-| API health | `http://localhost:3000/api/health` | Runtime health check |
+| Service       | Address                                  | Purpose                       |
+| ------------- | ---------------------------------------- | ----------------------------- |
+| Web           | `http://localhost:5173`                  | React/Vite application        |
+| API           | `http://localhost:3000`                  | NestJS API                    |
+| API health    | `http://localhost:3000/api/health`       | Runtime health check          |
 | API readiness | `http://localhost:3000/api/health/ready` | PostgreSQL connectivity check |
-| PostgreSQL | `localhost:55432` | Local persistence |
+| PostgreSQL    | `localhost:55432`                        | Local persistence             |
 
 ## Stopping PostgreSQL
 

@@ -18,7 +18,10 @@ export abstract class ConfigurationError extends Error {
   abstract readonly code: ConfigurationErrorCode;
   readonly issues: readonly ConfigurationIssue[];
 
-  protected constructor(summary: string, issues: readonly ConfigurationIssue[]) {
+  protected constructor(
+    summary: string,
+    issues: readonly ConfigurationIssue[],
+  ) {
     const safeIssues = issues.map((issue) => Object.freeze({ ...issue }));
     const details = safeIssues
       .map((issue) => `[${issue.path}] ${issue.message}`)
@@ -44,7 +47,7 @@ export abstract class ConfigurationError extends Error {
 }
 
 export class RuntimeConfigurationError extends ConfigurationError {
-  readonly name = 'RuntimeConfigurationError';
+  override readonly name = 'RuntimeConfigurationError';
   readonly code = 'INVALID_RUNTIME_CONFIGURATION' as const;
 
   constructor(issues: readonly ConfigurationIssue[]) {
@@ -53,7 +56,7 @@ export class RuntimeConfigurationError extends ConfigurationError {
 }
 
 export class CognitiveReviewConfigurationError extends ConfigurationError {
-  readonly name = 'CognitiveReviewConfigurationError';
+  override readonly name = 'CognitiveReviewConfigurationError';
   readonly code = 'INVALID_COGNITIVE_REVIEW_CONFIGURATION' as const;
 
   constructor(issues: readonly ConfigurationIssue[]) {
@@ -62,7 +65,7 @@ export class CognitiveReviewConfigurationError extends ConfigurationError {
 }
 
 export class RepositoryAnalysisLimitsError extends ConfigurationError {
-  readonly name = 'RepositoryAnalysisLimitsError';
+  override readonly name = 'RepositoryAnalysisLimitsError';
   readonly code = 'INVALID_REPOSITORY_ANALYSIS_LIMITS' as const;
 
   constructor(issues: readonly ConfigurationIssue[]) {

@@ -9,7 +9,8 @@ import {
 } from './runtime';
 
 const commonEnvironment = (): RuntimeEnvironment => ({
-  DATABASE_URL: 'postgresql://postgres:postgres@localhost:5432/cognitive_review',
+  DATABASE_URL:
+    'postgresql://postgres:postgres@localhost:5432/cognitive_review',
   APP_URL: 'http://localhost:3000',
   SESSION_SECRET: 'session-secret-that-is-at-least-32-characters',
   GITHUB_APP_ID: '12345',
@@ -76,7 +77,9 @@ describe('runtime environment configuration', () => {
     });
 
     expect('openRouterApiKey' in configuration).toBe(false);
-    expect(JSON.stringify(configuration)).not.toContain('sk-or-should-not-be-used');
+    expect(JSON.stringify(configuration)).not.toContain(
+      'sk-or-should-not-be-used',
+    );
   });
 
   it('accepts model and repository-analysis limit overrides', () => {

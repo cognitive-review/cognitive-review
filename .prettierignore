@@ -1,0 +1,7 @@
+**/coverage/**
+**/dist/**
+**/node_modules/**
+**/*.tsbuildinfo
+.pnpm-store/**
+packages/database/migrations/**
+pnpm-lock.yaml

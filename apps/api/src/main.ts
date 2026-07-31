@@ -7,7 +7,7 @@ import { createRequestLoggingMiddleware } from './logging/request-logging.middle
 
 const logger = new JsonLogger({
   service: 'cognitive-review-api',
-  environment: process.env.NODE_ENV ?? 'development',
+  environment: process.env['NODE_ENV'] ?? 'development',
 });
 
 async function bootstrap() {

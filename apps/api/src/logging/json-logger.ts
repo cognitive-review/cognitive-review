@@ -52,14 +52,16 @@ export class JsonLogger implements LoggerService {
   ): void {
     const optionalParams = [...rawOptionalParams];
     const lastParam = optionalParams.at(-1);
-    const context =
-      typeof lastParam === 'string' ? optionalParams.pop() : undefined;
+    const context = typeof lastParam === 'string' ? lastParam : undefined;
+    if (context !== undefined) {
+      optionalParams.pop();
+    }
     const requestContext = getRequestContext();
     const error = rawMessage instanceof Error ? rawMessage : undefined;
     const message =
       typeof rawMessage === 'string'
         ? redactSensitiveText(rawMessage)
-        : error
+        : error !== undefined
           ? redactSensitiveText(error.message)
           : 'Structured log';
 
@@ -70,29 +72,29 @@ export class JsonLogger implements LoggerService {
       message,
     };
 
-    if (this.options.environment) {
-      record.environment = this.options.environment;
+    if (this.options.environment !== undefined) {
+      record['environment'] = this.options.environment;
     }
 
-    if (requestContext) {
-      record.requestId = requestContext.requestId;
-      record.correlationSource = requestContext.correlationSource;
+    if (requestContext !== undefined) {
+      record['requestId'] = requestContext.requestId;
+      record['correlationSource'] = requestContext.correlationSource;
     }
 
-    if (context) {
-      record.context = context;
+    if (context !== undefined) {
+      record['context'] = context;
     }
 
-    if (error) {
-      record.error = error;
+    if (error !== undefined) {
+      record['error'] = error;
     } else if (typeof rawMessage !== 'string') {
-      record.data = rawMessage;
+      record['data'] = rawMessage;
     }
 
     if (optionalParams.length === 1) {
-      record.details = optionalParams[0];
+      record['details'] = optionalParams[0];
     } else if (optionalParams.length > 1) {
-      record.details = optionalParams;
+      record['details'] = optionalParams;
     }
 
     this.write(`${JSON.stringify(redactSensitiveData(record))}\n`);

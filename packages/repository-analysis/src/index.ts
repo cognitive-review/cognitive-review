@@ -1,1 +1,2 @@
-export const repositoryAnalysisPackage = '@cognitive-review/repository-analysis';
+export const repositoryAnalysisPackage =
+  '@cognitive-review/repository-analysis';

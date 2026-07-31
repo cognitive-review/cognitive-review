@@ -13,8 +13,8 @@ version: 1
 ai:
   model: anthropic/claude-sonnet-4
 quiz:
-  questions: ${questions}
-  passing_score: ${passingScore}
+  questions: ${String(questions)}
+  passing_score: ${String(passingScore)}
 `;
 
 describe('.cognitive-review.yml configuration', () => {
@@ -54,28 +54,37 @@ quiz: {}
     expect(parsed.quiz).toEqual({ questions: 5, passing_score: 80 });
   });
 
-  it.each([4, 10])('accepts the inclusive question boundary %i', (questions) => {
-    expect(parseCognitiveReviewConfig(configuration(questions)).quiz.questions).toBe(
-      questions,
-    );
-  });
+  it.each([4, 10])(
+    'accepts the inclusive question boundary %i',
+    (questions) => {
+      expect(
+        parseCognitiveReviewConfig(configuration(questions)).quiz.questions,
+      ).toBe(questions);
+    },
+  );
 
-  it.each([3, 11])('rejects an out-of-range question count of %i', (questions) => {
-    const result = safeParseCognitiveReviewConfig(configuration(questions));
+  it.each([3, 11])(
+    'rejects an out-of-range question count of %i',
+    (questions) => {
+      const result = safeParseCognitiveReviewConfig(configuration(questions));
 
-    expect(result.success).toBe(false);
-    if (!result.success) {
-      expect(result.error.issues.map((issue) => issue.path)).toContain(
-        'quiz.questions',
-      );
-    }
-  });
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(result.error.issues.map((issue) => issue.path)).toContain(
+          'quiz.questions',
+        );
+      }
+    },
+  );
 
-  it.each([1, 100])('accepts the inclusive passing-score boundary %i', (score) => {
-    expect(parseCognitiveReviewConfig(configuration(5, score)).quiz.passing_score).toBe(
-      score,
-    );
-  });
+  it.each([1, 100])(
+    'accepts the inclusive passing-score boundary %i',
+    (score) => {
+      expect(
+        parseCognitiveReviewConfig(configuration(5, score)).quiz.passing_score,
+      ).toBe(score);
+    },
+  );
 
   it.each([0, 101])('rejects an out-of-range passing score of %i', (score) => {
     const result = safeParseCognitiveReviewConfig(configuration(5, score));
@@ -118,9 +127,7 @@ quiz: {}
     expect(result.success).toBe(false);
     if (!result.success) {
       expect(result.error).toBeInstanceOf(CognitiveReviewConfigurationError);
-      expect(result.error.code).toBe(
-        'INVALID_COGNITIVE_REVIEW_CONFIGURATION',
-      );
+      expect(result.error.code).toBe('INVALID_COGNITIVE_REVIEW_CONFIGURATION');
       expect(JSON.stringify(result.error)).not.toContain(
         'do-not-echo-this-value',
       );

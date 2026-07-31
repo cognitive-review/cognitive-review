@@ -6,18 +6,24 @@ import { databaseUrlFromEnv } from './src/client.js';
 const DEFAULT_LOCAL_DATABASE_URL =
   'postgresql://postgres:postgres@localhost:55432/cognitive_review';
 
-if (!process.env.DATABASE_URL) {
+function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
+  return (
+    error instanceof Error && 'code' in error && typeof error.code === 'string'
+  );
+}
+
+if (process.env['DATABASE_URL'] === undefined) {
   try {
     process.loadEnvFile(resolve(__dirname, '../../.env'));
   } catch (error: unknown) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+    if (!isErrnoException(error) || error.code !== 'ENOENT') {
       throw error;
     }
   }
 }
 
 const databaseUrl = databaseUrlFromEnv({
-  DATABASE_URL: process.env.DATABASE_URL ?? DEFAULT_LOCAL_DATABASE_URL,
+  DATABASE_URL: process.env['DATABASE_URL'] ?? DEFAULT_LOCAL_DATABASE_URL,
 });
 
 export default defineConfig({

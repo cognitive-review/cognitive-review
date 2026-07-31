@@ -1,4 +1,6 @@
-export function HomePage() {
+import type { JSX } from 'react';
+
+export function HomePage(): JSX.Element {
   return (
     <main className="shell">
       <section className="hero">

@@ -74,7 +74,7 @@ describe('configuration namespaces', () => {
       ENCRYPTION_MASTER_KEY:
         'synthetic-encryption-master-key-at-least-32-characters',
     };
-    delete process.env.OPENROUTER_API_KEY;
+    delete process.env['OPENROUTER_API_KEY'];
 
     expect(openRouterConfig()).toEqual({
       credentialSource: 'installation',

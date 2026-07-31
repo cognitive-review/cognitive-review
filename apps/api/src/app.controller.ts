@@ -15,7 +15,7 @@ export class AppController {
   }
 
   @Get('health/ready')
-  getReadiness(): Promise<ReadinessResponse> {
+  async getReadiness(): Promise<ReadinessResponse> {
     return this.appService.getReadiness();
   }
 }

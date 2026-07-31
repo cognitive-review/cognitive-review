@@ -85,8 +85,10 @@ describe('MVP database schema', () => {
     expect(
       getTableConfig(quizAttempts).foreignKeys.some(
         (foreignKey) =>
-          foreignKey.reference().columns.map((column) => column.name).join() ===
-          'quiz_id,head_sha',
+          foreignKey
+            .reference()
+            .columns.map((column) => column.name)
+            .join() === 'quiz_id,head_sha',
       ),
     ).toBe(true);
   });

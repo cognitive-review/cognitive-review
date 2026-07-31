@@ -50,9 +50,7 @@ export const users = pgTable(
     firstSignedInAt: timestampColumn('first_signed_in_at')
       .defaultNow()
       .notNull(),
-    lastSignedInAt: timestampColumn('last_signed_in_at')
-      .defaultNow()
-      .notNull(),
+    lastSignedInAt: timestampColumn('last_signed_in_at').defaultNow().notNull(),
     createdAt: timestampColumn('created_at').defaultNow().notNull(),
     updatedAt: timestampColumn('updated_at').defaultNow().notNull(),
   },
@@ -69,9 +67,7 @@ export const githubInstallations = pgTable(
     githubAccountId: githubId('github_account_id').notNull(),
     accountLogin: varchar('account_login', { length: 255 }).notNull(),
     accountType: varchar('account_type', { length: 32 }).notNull(),
-    status: githubInstallationStatusEnum('status')
-      .default('ACTIVE')
-      .notNull(),
+    status: githubInstallationStatusEnum('status').default('ACTIVE').notNull(),
     installedAt: timestampColumn('installed_at').defaultNow().notNull(),
     suspendedAt: timestampColumn('suspended_at'),
     deletedAt: timestampColumn('deleted_at'),
@@ -277,10 +273,7 @@ export const questions = pgTable(
         (${table.type} in ('completion', 'short_answer') and ${table.options} is null and ${table.correctOptionId} is null and cardinality(${table.expectedConcepts}) > 0)
       )`,
     ),
-    check(
-      'questions_have_concepts',
-      sql`cardinality(${table.concepts}) > 0`,
-    ),
+    check('questions_have_concepts', sql`cardinality(${table.concepts}) > 0`),
   ],
 );
 
@@ -297,9 +290,7 @@ export const quizAttempts = pgTable(
       }),
     attemptNumber: integer('attempt_number').notNull(),
     headSha: varchar('head_sha', { length: 64 }).notNull(),
-    status: quizAttemptStatusEnum('status')
-      .default('IN_PROGRESS')
-      .notNull(),
+    status: quizAttemptStatusEnum('status').default('IN_PROGRESS').notNull(),
     score: smallint('score'),
     passed: boolean('passed'),
     startedAt: timestampColumn('started_at').defaultNow().notNull(),
@@ -527,9 +518,7 @@ export const webhookDeliveries = pgTable(
     event: varchar('event', { length: 64 }).notNull(),
     action: varchar('action', { length: 64 }),
     payload: jsonb('payload').$type<Record<string, unknown>>().notNull(),
-    status: webhookDeliveryStatusEnum('status')
-      .default('RECEIVED')
-      .notNull(),
+    status: webhookDeliveryStatusEnum('status').default('RECEIVED').notNull(),
     attemptCount: integer('attempt_count').default(0).notNull(),
     lastError: text('last_error'),
     receivedAt: timestampColumn('received_at').defaultNow().notNull(),
@@ -565,7 +554,9 @@ export const backgroundJobs = pgTable(
     }),
     webhookDeliveryId: uuid('webhook_delivery_id').references(
       () => webhookDeliveries.id,
-      { onDelete: 'set null' },
+      {
+        onDelete: 'set null',
+      },
     ),
     payload: jsonb('payload').$type<BackgroundJobPayload>().notNull(),
     attemptCount: integer('attempt_count').default(0).notNull(),
@@ -645,10 +636,7 @@ export const sessions = pgTable(
   (table) => [
     uniqueIndex('sessions_token_hash_unique').on(table.tokenHash),
     uniqueIndex('sessions_csrf_token_hash_unique').on(table.csrfTokenHash),
-    index('sessions_user_expires_idx').on(
-      table.githubUserId,
-      table.expiresAt,
-    ),
+    index('sessions_user_expires_idx').on(table.githubUserId, table.expiresAt),
     index('sessions_active_expiry_idx')
       .on(table.expiresAt)
       .where(sql`${table.revokedAt} is null`),
@@ -682,7 +670,8 @@ export type NewQuizAttempt = typeof quizAttempts.$inferInsert;
 export type Answer = typeof answers.$inferSelect;
 export type NewAnswer = typeof answers.$inferInsert;
 export type ComprehensionEvidence = typeof comprehensionEvidence.$inferSelect;
-export type NewComprehensionEvidence = typeof comprehensionEvidence.$inferInsert;
+export type NewComprehensionEvidence =
+  typeof comprehensionEvidence.$inferInsert;
 export type GithubCheckRun = typeof githubCheckRuns.$inferSelect;
 export type NewGithubCheckRun = typeof githubCheckRuns.$inferInsert;
 export type GithubComment = typeof githubComments.$inferSelect;

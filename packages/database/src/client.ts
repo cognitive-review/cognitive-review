@@ -1,16 +1,38 @@
 import { drizzle } from 'drizzle-orm/postgres-js';
 import postgres from 'postgres';
+import { z } from 'zod';
 
 import * as schema from './schema/index.js';
 
 const POSTGRES_PROTOCOLS = new Set(['postgres:', 'postgresql:']);
 
 export interface DatabaseClientOptions {
-  maxConnections?: number;
-  idleTimeoutSeconds?: number;
-  connectionTimeoutSeconds?: number;
-  prepareStatements?: boolean;
+  maxConnections?: number | undefined;
+  idleTimeoutSeconds?: number | undefined;
+  connectionTimeoutSeconds?: number | undefined;
+  prepareStatements?: boolean | undefined;
 }
+
+const positiveIntegerOption = (name: string) => {
+  const message = `${name} must be a positive integer`;
+
+  return z
+    .number({ error: message })
+    .int({ error: message })
+    .positive({ error: message })
+    .optional();
+};
+
+const databaseClientOptionsSchema: z.ZodType<DatabaseClientOptions> = z
+  .object({
+    maxConnections: positiveIntegerOption('maxConnections'),
+    idleTimeoutSeconds: positiveIntegerOption('idleTimeoutSeconds'),
+    connectionTimeoutSeconds: positiveIntegerOption('connectionTimeoutSeconds'),
+    prepareStatements: z
+      .boolean({ error: 'prepareStatements must be a boolean' })
+      .optional(),
+  })
+  .strict();
 
 export function parseDatabaseUrl(value: unknown): string {
   if (typeof value !== 'string' || value.trim().length === 0) {
@@ -27,7 +49,9 @@ export function parseDatabaseUrl(value: unknown): string {
   }
 
   if (!POSTGRES_PROTOCOLS.has(parsed.protocol)) {
-    throw new Error('DATABASE_URL must use the postgres or postgresql protocol');
+    throw new Error(
+      'DATABASE_URL must use the postgres or postgresql protocol',
+    );
   }
 
   if (parsed.hostname.length === 0 || parsed.pathname.length <= 1) {
@@ -40,7 +64,7 @@ export function parseDatabaseUrl(value: unknown): string {
 export function databaseUrlFromEnv(
   env: Readonly<Record<string, string | undefined>>,
 ): string {
-  return parseDatabaseUrl(env.DATABASE_URL);
+  return parseDatabaseUrl(env['DATABASE_URL']);
 }
 
 function positiveInteger(
@@ -57,9 +81,21 @@ function positiveInteger(
   return result;
 }
 
-export function createDatabase(
+function parseDatabaseClientOptions(value: unknown): DatabaseClientOptions {
+  const result = databaseClientOptionsSchema.safeParse(value);
+
+  if (result.success) {
+    return result.data;
+  }
+
+  throw new Error(
+    result.error.issues[0]?.message ?? 'Invalid database client options',
+  );
+}
+
+function createDatabaseConnection(
   databaseUrl: unknown,
-  options: DatabaseClientOptions = {},
+  options: DatabaseClientOptions,
 ) {
   const connectionString = parseDatabaseUrl(databaseUrl);
   const maxConnections = positiveInteger(
@@ -77,13 +113,6 @@ export function createDatabase(
     options.connectionTimeoutSeconds,
     10,
   );
-
-  if (
-    options.prepareStatements !== undefined &&
-    typeof options.prepareStatements !== 'boolean'
-  ) {
-    throw new Error('prepareStatements must be a boolean');
-  }
 
   const client = postgres(connectionString, {
     connect_timeout: connectionTimeoutSeconds,
@@ -108,5 +137,15 @@ export function createDatabase(
   } as const;
 }
 
-export type DatabaseConnection = ReturnType<typeof createDatabase>;
+export type DatabaseConnection = ReturnType<typeof createDatabaseConnection>;
 export type Database = DatabaseConnection['db'];
+
+export function createDatabase(
+  databaseUrl: unknown,
+  options: unknown = {},
+): DatabaseConnection {
+  return createDatabaseConnection(
+    databaseUrl,
+    parseDatabaseClientOptions(options),
+  );
+}

@@ -6,9 +6,7 @@ export const REQUEST_ID_HEADER = 'x-request-id';
 export const GITHUB_DELIVERY_HEADER = 'x-github-delivery';
 
 export type CorrelationSource =
-  | 'github_delivery'
-  | 'request_header'
-  | 'generated';
+  'github_delivery' | 'request_header' | 'generated';
 
 export interface RequestContext {
   requestId: string;
@@ -40,7 +38,7 @@ export function resolveRequestCorrelation(
   generateRequestId: () => string = randomUUID,
 ): RequestContext {
   const githubDeliveryId = readHeader(headers, GITHUB_DELIVERY_HEADER);
-  if (githubDeliveryId) {
+  if (githubDeliveryId !== undefined) {
     return {
       requestId: githubDeliveryId,
       correlationSource: 'github_delivery',
@@ -48,7 +46,7 @@ export function resolveRequestCorrelation(
   }
 
   const incomingRequestId = readHeader(headers, REQUEST_ID_HEADER);
-  if (incomingRequestId) {
+  if (incomingRequestId !== undefined) {
     return {
       requestId: incomingRequestId,
       correlationSource: 'request_header',

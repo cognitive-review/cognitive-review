@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
-import { createDatabase, databaseUrlFromEnv, parseDatabaseUrl } from './client.js';
+import {
+  createDatabase,
+  databaseUrlFromEnv,
+  parseDatabaseUrl,
+} from './client.js';
 
 describe('database URL validation', () => {
   it.each([
@@ -23,10 +27,18 @@ describe('database URL validation', () => {
 
   it('does not expose credentials when validation fails', () => {
     const secret = 'should-never-appear';
+    let caughtError: unknown;
 
-    expect(() =>
-      parseDatabaseUrl(`https://user:${secret}@db.example.com/database`),
-    ).toThrowError(expect.not.stringContaining(secret));
+    try {
+      parseDatabaseUrl(`https://user:${secret}@db.example.com/database`);
+    } catch (error: unknown) {
+      caughtError = error;
+    }
+
+    expect(caughtError).toBeInstanceOf(Error);
+    if (caughtError instanceof Error) {
+      expect(caughtError.message).not.toContain(secret);
+    }
   });
 });
 
@@ -43,7 +55,7 @@ describe('database client factory', () => {
     ).toThrow('idleTimeoutSeconds must be a positive integer');
     expect(() =>
       createDatabase(databaseUrl, {
-        prepareStatements: 'yes' as unknown as boolean,
+        prepareStatements: 'yes',
       }),
     ).toThrow('prepareStatements must be a boolean');
   });

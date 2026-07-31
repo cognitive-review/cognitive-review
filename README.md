@@ -120,6 +120,9 @@ service addresses, and environment-safety notes.
 Useful commands:
 
 ```bash
+pnpm quality
+pnpm format
+pnpm lint
 pnpm build
 pnpm typecheck
 pnpm test

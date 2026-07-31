@@ -38,20 +38,17 @@ export const githubCheckStatusEnum = pgEnum('github_check_status', [
   'completed',
 ]);
 
-export const githubCheckConclusionEnum = pgEnum(
-  'github_check_conclusion',
-  [
-    'action_required',
-    'success',
-    'failure',
-    'neutral',
-    'cancelled',
-    'skipped',
-    'timed_out',
-    'stale',
-    'startup_failure',
-  ],
-);
+export const githubCheckConclusionEnum = pgEnum('github_check_conclusion', [
+  'action_required',
+  'success',
+  'failure',
+  'neutral',
+  'cancelled',
+  'skipped',
+  'timed_out',
+  'stale',
+  'startup_failure',
+]);
 
 export const webhookDeliveryStatusEnum = pgEnum('webhook_delivery_status', [
   'RECEIVED',

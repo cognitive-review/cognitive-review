@@ -17,7 +17,7 @@ const requiredString = (message: string) =>
 
 const requiredSecret = (name: string, minimumLength = 1) =>
   z.preprocess(
-    (value) => (value === undefined || value === null ? '' : value),
+    (value) => value ?? '',
     z.string().superRefine((value, context) => {
       if (value.trim().length === 0) {
         context.addIssue({
@@ -30,7 +30,7 @@ const requiredSecret = (name: string, minimumLength = 1) =>
       if (value.length < minimumLength) {
         context.addIssue({
           code: 'custom',
-          message: `${name} must contain at least ${minimumLength} characters`,
+          message: `${name} must contain at least ${String(minimumLength)} characters`,
         });
       }
     }),
@@ -68,25 +68,17 @@ const positiveIntegerEnvironmentVariable = (
   defaultValue: number,
   maximumValue = Number.MAX_SAFE_INTEGER,
 ) =>
-  z.preprocess(
-    (value) => {
-      if (value === undefined || value === '') {
-        return undefined;
-      }
+  z.preprocess((value) => {
+    if (value === undefined || value === '') {
+      return undefined;
+    }
 
-      if (typeof value === 'string' && /^\d+$/.test(value)) {
-        return Number(value);
-      }
+    if (typeof value === 'string' && /^\d+$/.test(value)) {
+      return Number(value);
+    }
 
-      return value;
-    },
-    z
-      .number()
-      .int()
-      .positive()
-      .max(maximumValue)
-      .default(defaultValue),
-  );
+    return value;
+  }, z.number().int().positive().max(maximumValue).default(defaultValue));
 
 const nodeEnvironmentSchema = z.preprocess(
   (value) =>
@@ -110,7 +102,9 @@ const commonRuntimeEnvironmentShape = {
   GITHUB_WEBHOOK_SECRET: requiredSecret('GITHUB_WEBHOOK_SECRET'),
   DEFAULT_OPENROUTER_MODEL: z.preprocess(
     (value) =>
-      typeof value === 'string' && value.trim().length === 0 ? undefined : value,
+      typeof value === 'string' && value.trim().length === 0
+        ? undefined
+        : value,
     z.string().trim().min(1).default(DEFAULT_OPENROUTER_MODEL),
   ),
   MAX_DIFF_CHARACTERS: positiveIntegerEnvironmentVariable(
@@ -159,16 +153,14 @@ export interface SaasRuntimeConfiguration extends CommonRuntimeConfiguration {
   readonly openRouterApiKey?: never;
 }
 
-export interface SelfHostedRuntimeConfiguration
-  extends CommonRuntimeConfiguration {
+export interface SelfHostedRuntimeConfiguration extends CommonRuntimeConfiguration {
   readonly deploymentMode: 'self_hosted';
   readonly encryptionMasterKey?: string;
   readonly openRouterApiKey: string;
 }
 
 export type RuntimeConfiguration =
-  | SaasRuntimeConfiguration
-  | SelfHostedRuntimeConfiguration;
+  SaasRuntimeConfiguration | SelfHostedRuntimeConfiguration;
 
 function toCommonRuntimeConfiguration(
   environment:
@@ -214,7 +206,9 @@ export const runtimeEnvironmentSchema = z
     return {
       ...common,
       deploymentMode: 'self_hosted',
-      encryptionMasterKey: environment.ENCRYPTION_MASTER_KEY,
+      ...(environment.ENCRYPTION_MASTER_KEY === undefined
+        ? {}
+        : { encryptionMasterKey: environment.ENCRYPTION_MASTER_KEY }),
       openRouterApiKey: environment.OPENROUTER_API_KEY,
     };
   });

@@ -1,4 +1,4 @@
-import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { IncomingHttpHeaders } from 'node:http';
 import type { JsonLogger } from './json-logger';
 import {
   REQUEST_ID_HEADER,
@@ -6,13 +6,22 @@ import {
   runWithRequestContext,
 } from './request-context';
 
-interface CorrelatedRequest extends IncomingMessage {
+interface CorrelatedRequest {
+  readonly headers: IncomingHttpHeaders;
+  readonly method?: string;
   originalUrl?: string;
   requestId?: string;
+  readonly url?: string;
+}
+
+interface CorrelatedResponse {
+  readonly statusCode: number;
+  once(event: 'finish', listener: () => void): unknown;
+  setHeader(name: string, value: string): unknown;
 }
 
 function requestPath(request: CorrelatedRequest): string {
-  return (request.originalUrl ?? request.url ?? '/').split('?', 1)[0];
+  return (request.originalUrl ?? request.url ?? '/').split('?', 1)[0] ?? '/';
 }
 
 /**
@@ -22,7 +31,7 @@ function requestPath(request: CorrelatedRequest): string {
 export function createRequestLoggingMiddleware(logger: JsonLogger) {
   return (
     request: CorrelatedRequest,
-    response: ServerResponse,
+    response: CorrelatedResponse,
     next: () => void,
   ): void => {
     const context = resolveRequestCorrelation(request.headers);
