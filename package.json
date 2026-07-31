@@ -1,0 +1,20 @@
+{
+  "name": "cognitive-review",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Prove that a human understands a pull request before it is merged.",
+  "license": "AGPL-3.0-only",
+  "packageManager": "pnpm@10.13.1",
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "dev": "pnpm --parallel --filter @cognitive-review/api --filter @cognitive-review/web dev",
+    "dev:api": "pnpm --filter @cognitive-review/api dev",
+    "dev:web": "pnpm --filter @cognitive-review/web dev",
+    "test": "pnpm -r test",
+    "typecheck": "pnpm -r typecheck"
+  }
+}
