@@ -95,18 +95,23 @@ Requirements:
 
 - Node.js 22 or newer
 - pnpm 10 or newer
+- Docker with Docker Compose
 
 Install dependencies and start both applications:
 
 ```bash
 pnpm install
 cp .env.example .env
+docker compose up -d postgres
 pnpm dev
 ```
 
 The web application runs at `http://localhost:5173`. The API runs at
 `http://localhost:3000`, with its health endpoint at
 `http://localhost:3000/api/health`.
+
+See the [local development guide](docs/development.md) for database setup,
+service addresses, and environment-safety notes.
 
 Useful commands:
 

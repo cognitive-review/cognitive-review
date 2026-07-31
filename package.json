@@ -11,6 +11,9 @@
   },
   "scripts": {
     "build": "pnpm -r build",
+    "db:down": "docker compose down",
+    "db:logs": "docker compose logs -f postgres",
+    "db:up": "docker compose up -d postgres",
     "dev": "pnpm --parallel --filter @cognitive-review/api --filter @cognitive-review/web dev",
     "dev:api": "pnpm --filter @cognitive-review/api dev",
     "dev:web": "pnpm --filter @cognitive-review/web dev",
