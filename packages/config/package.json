@@ -2,19 +2,61 @@
   "name": "@cognitive-review/config",
   "version": "0.0.0",
   "private": true,
-  "type": "module",
+  "type": "commonjs",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
   "exports": {
-    ".": "./src/index.ts",
-    "./cognitive-review": "./src/cognitive-review.ts",
-    "./errors": "./src/errors.ts",
-    "./repository-analysis": "./src/repository-analysis.ts",
-    "./runtime": "./src/runtime.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "require": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./cognitive-review": {
+      "types": "./dist/cognitive-review.d.ts",
+      "require": "./dist/cognitive-review.js",
+      "default": "./dist/cognitive-review.js"
+    },
+    "./errors": {
+      "types": "./dist/errors.d.ts",
+      "require": "./dist/errors.js",
+      "default": "./dist/errors.js"
+    },
+    "./repository-analysis": {
+      "types": "./dist/repository-analysis.d.ts",
+      "require": "./dist/repository-analysis.js",
+      "default": "./dist/repository-analysis.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime.d.ts",
+      "require": "./dist/runtime.js",
+      "default": "./dist/runtime.js"
+    }
+  },
+  "typesVersions": {
+    "*": {
+      "cognitive-review": [
+        "dist/cognitive-review.d.ts"
+      ],
+      "errors": [
+        "dist/errors.d.ts"
+      ],
+      "repository-analysis": [
+        "dist/repository-analysis.d.ts"
+      ],
+      "runtime": [
+        "dist/runtime.d.ts"
+      ]
+    }
   },
   "scripts": {
-    "build": "tsc --noEmit",
+    "build": "tsc --project tsconfig.build.json",
     "test": "vitest run",
     "test:watch": "vitest",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "verify:commonjs": "pnpm run build && node ./scripts/verify-commonjs.cjs"
   },
   "dependencies": {
     "yaml": "^2.8.1",
