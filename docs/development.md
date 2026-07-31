@@ -18,7 +18,7 @@ pnpm install
 cp .env.example .env
 ```
 
-The example configuration uses a PostgreSQL instance on port `5432` with a
+The example configuration uses a PostgreSQL instance on port `55432` with a
 database named `cognitive_review`. Its credentials are intended for local
 development only.
 
@@ -35,8 +35,16 @@ docker compose ps postgres
 ```
 
 After PostgreSQL becomes healthy, apply the committed database migrations and
-start the applications using the workspace scripts documented in the root
-README.
+start the applications:
+
+```bash
+pnpm db:migrate
+pnpm dev
+```
+
+The API validates all required environment variables before it starts. Fill in
+the GitHub App and OpenRouter values in `.env`; blank example values are
+intentionally rejected.
 
 ## Local services
 
@@ -45,7 +53,8 @@ README.
 | Web | `http://localhost:5173` | React/Vite application |
 | API | `http://localhost:3000` | NestJS API |
 | API health | `http://localhost:3000/api/health` | Runtime health check |
-| PostgreSQL | `localhost:5432` | Local persistence |
+| API readiness | `http://localhost:3000/api/health/ready` | PostgreSQL connectivity check |
+| PostgreSQL | `localhost:55432` | Local persistence |
 
 ## Stopping PostgreSQL
 

@@ -103,12 +103,16 @@ Install dependencies and start both applications:
 pnpm install
 cp .env.example .env
 docker compose up -d postgres
+pnpm db:migrate
 pnpm dev
 ```
 
 The web application runs at `http://localhost:5173`. The API runs at
 `http://localhost:3000`, with its health endpoint at
 `http://localhost:3000/api/health`.
+
+The database-backed readiness endpoint is available at
+`http://localhost:3000/api/health/ready`.
 
 See the [local development guide](docs/development.md) for database setup,
 service addresses, and environment-safety notes.
@@ -119,6 +123,8 @@ Useful commands:
 pnpm build
 pnpm typecheck
 pnpm test
+pnpm db:check
+pnpm db:migrate
 pnpm dev:api
 pnpm dev:web
 ```

@@ -9,7 +9,10 @@ const logger = new JsonLogger({
 });
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule, { logger });
+  const app = await NestFactory.create(AppModule, {
+    abortOnError: false,
+    logger,
+  });
   app.use(createRequestLoggingMiddleware(logger));
   app.setGlobalPrefix('api');
   app.enableShutdownHooks();

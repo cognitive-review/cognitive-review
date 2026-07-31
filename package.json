@@ -11,12 +11,19 @@
   },
   "scripts": {
     "build": "pnpm -r build",
+    "db:check": "pnpm --filter @cognitive-review/database db:check",
     "db:down": "docker compose down",
+    "db:generate": "pnpm --filter @cognitive-review/database db:generate",
     "db:logs": "docker compose logs -f postgres",
+    "db:migrate": "pnpm --filter @cognitive-review/database db:migrate",
+    "db:studio": "pnpm --filter @cognitive-review/database db:studio",
     "db:up": "docker compose up -d postgres",
     "dev": "pnpm --parallel --filter @cognitive-review/api --filter @cognitive-review/web dev",
     "dev:api": "pnpm --filter @cognitive-review/api dev",
     "dev:web": "pnpm --filter @cognitive-review/web dev",
+    "predev": "pnpm --filter @cognitive-review/config build && pnpm --filter @cognitive-review/database build",
+    "predev:api": "pnpm --filter @cognitive-review/config build && pnpm --filter @cognitive-review/database build",
+    "pretypecheck": "pnpm --filter @cognitive-review/config build && pnpm --filter @cognitive-review/database build",
     "test": "pnpm -r test",
     "typecheck": "pnpm -r typecheck"
   }

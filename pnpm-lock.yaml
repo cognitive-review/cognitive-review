@@ -10,6 +10,12 @@ importers:
 
   apps/api:
     dependencies:
+      '@cognitive-review/config':
+        specifier: workspace:*
+        version: link:../../packages/config
+      '@cognitive-review/database':
+        specifier: workspace:*
+        version: link:../../packages/database
       '@nestjs/common':
         specifier: ^11.1.6
         version: 11.1.28(reflect-metadata@0.2.2)(rxjs@7.8.2)

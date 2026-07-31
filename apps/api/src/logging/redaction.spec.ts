@@ -72,4 +72,24 @@ describe('redactSensitiveData', () => {
     expect(redacted).not.toContain('session-secret-value');
     expect(redacted).not.toContain('private-key-material');
   });
+
+  it('scrubs credentials embedded in URLs and provider token formats', () => {
+    const redacted = redactSensitiveText(
+      [
+        'postgresql://reviewer:database-password@database:5432/cognitive_review',
+        'sk-or-v1-openrouterToken123',
+        'ghp_123456789012345678901234567890123456',
+        'github_pat_11AA_exampleTokenValue',
+      ].join('\n'),
+    );
+
+    expect(redacted).toContain(
+      'postgresql://reviewer:[REDACTED]@database:5432/cognitive_review',
+    );
+    expect(redacted.match(/\[REDACTED API KEY\]/g)).toHaveLength(3);
+    expect(redacted).not.toContain('database-password');
+    expect(redacted).not.toContain('openrouterToken123');
+    expect(redacted).not.toContain('123456789012345678901234567890123456');
+    expect(redacted).not.toContain('exampleTokenValue');
+  });
 });

@@ -64,6 +64,14 @@ export function redactSensitiveText(value: string): string {
       '[REDACTED PRIVATE KEY]',
     )
     .replace(
+      /\b([a-z][a-z0-9+.-]*:\/\/[^:\s/@]+:)([^@\s/]+)(@)/gi,
+      '$1[REDACTED]$3',
+    )
+    .replace(
+      /\b(?:sk-or-v1-[A-Za-z0-9_-]+|github_pat_[A-Za-z0-9_]+|gh[pousr]_[A-Za-z0-9]{20,})\b/g,
+      '[REDACTED API KEY]',
+    )
+    .replace(
       /\b(authorization|proxy[-_ ]?authorization|cookie|set[-_ ]?cookie|x[-_ ]?hub[-_ ]?signature(?:[-_ ]?256)?|x[-_ ]?github[-_ ]?signature(?:[-_ ]?256)?|github[-_ ]?(?:webhook[-_ ]?)?signature|[a-z0-9_-]*api[-_ ]?key|[a-z0-9_-]*private[-_ ]?key|[a-z0-9_-]*(?:secret|token|password|passphrase))\s*([:=])\s*([^\r\n]+)/gi,
       '$1$2 [REDACTED]',
     )

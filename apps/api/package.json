@@ -4,12 +4,14 @@
   "private": true,
   "scripts": {
     "build": "nest build",
-    "dev": "nest start --watch",
+    "dev": "nest start --watch --env-file ../../.env",
     "start": "node dist/main.js",
     "test": "jest",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@cognitive-review/config": "workspace:*",
+    "@cognitive-review/database": "workspace:*",
     "@nestjs/common": "^11.1.6",
     "@nestjs/core": "^11.1.6",
     "@nestjs/platform-express": "^11.1.6",
