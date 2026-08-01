@@ -449,7 +449,8 @@ export const githubCheckRuns = pgTable(
   'github_check_runs',
   {
     id: uuid('id').defaultRandom().primaryKey(),
-    githubCheckRunId: githubId('github_check_run_id').notNull(),
+    githubCheckRunId: githubId('github_check_run_id'),
+    externalId: varchar('external_id', { length: 255 }).notNull(),
     repositoryId: uuid('repository_id').notNull(),
     pullRequestNumber: integer('pull_request_number').notNull(),
     quizId: uuid('quiz_id').references(() => quizzes.id, {
@@ -466,11 +467,20 @@ export const githubCheckRuns = pgTable(
     summary: text('summary'),
     startedAt: timestampColumn('started_at'),
     completedAt: timestampColumn('completed_at'),
+    claimGeneration: integer('claim_generation').default(0).notNull(),
+    leaseOwner: varchar('lease_owner', { length: 255 }),
+    leaseExpiresAt: timestampColumn('lease_expires_at'),
     createdAt: timestampColumn('created_at').defaultNow().notNull(),
     updatedAt: timestampColumn('updated_at').defaultNow().notNull(),
   },
   (table) => [
     unique('github_check_runs_github_id_unique').on(table.githubCheckRunId),
+    unique('github_check_runs_external_id_unique').on(table.externalId),
+    unique('github_check_runs_intent_unique').on(
+      table.repositoryId,
+      table.pullRequestNumber,
+      table.headSha,
+    ),
     foreignKey({
       name: 'github_check_runs_pull_request_fk',
       columns: [table.repositoryId, table.pullRequestNumber],
@@ -482,12 +492,38 @@ export const githubCheckRuns = pgTable(
       table.headSha,
     ),
     index('github_check_runs_status_idx').on(table.status, table.updatedAt),
+    index('github_check_runs_unfulfilled_lease_idx')
+      .on(table.leaseExpiresAt, table.createdAt)
+      .where(sql`${table.githubCheckRunId} is null`),
     check(
       'github_check_runs_completion_state',
       sql`(
         (${table.status} = 'completed' and ${table.conclusion} is not null and ${table.completedAt} is not null)
         or
         (${table.status} <> 'completed' and ${table.conclusion} is null and ${table.completedAt} is null)
+      )`,
+    ),
+    check(
+      'github_check_runs_claim_generation_nonnegative',
+      sql`${table.claimGeneration} >= 0`,
+    ),
+    check(
+      'github_check_runs_lease_pair',
+      sql`(${table.leaseOwner} is null) = (${table.leaseExpiresAt} is null)`,
+    ),
+    check(
+      'github_check_runs_unfulfilled_state',
+      sql`${table.githubCheckRunId} is not null or (
+        ${table.status} = 'queued'
+        and ${table.conclusion} is null
+        and ${table.startedAt} is null
+        and ${table.completedAt} is null
+      )`,
+    ),
+    check(
+      'github_check_runs_fulfilled_unleased',
+      sql`${table.githubCheckRunId} is null or (
+        ${table.leaseOwner} is null and ${table.leaseExpiresAt} is null
       )`,
     ),
   ],

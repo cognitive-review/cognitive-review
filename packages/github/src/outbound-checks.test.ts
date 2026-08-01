@@ -82,6 +82,23 @@ function clientFor(adapter: GitHubRequestAdapter) {
   });
 }
 
+function createBarrier() {
+  let releaseBarrier: (() => void) | null = null;
+  const wait = new Promise<void>((resolve) => {
+    releaseBarrier = resolve;
+  });
+
+  return {
+    wait,
+    release(): void {
+      if (releaseBarrier === null) {
+        throw new Error('Barrier was not initialized');
+      }
+      releaseBarrier();
+    },
+  } as const;
+}
+
 async function captureProviderError(
   operation: Promise<unknown>,
 ): Promise<GitHubProviderError> {
@@ -257,6 +274,69 @@ describe('Cognitive Review check runs', () => {
       checkRunId: 30_001,
       disposition: 'reconciled',
       externalId: EXTERNAL_ID,
+    });
+  });
+
+  it('serializes concurrent same-intent creation before reconciliation', async () => {
+    const firstLookupEntered = createBarrier();
+    const releaseFirstLookup = createBarrier();
+    const requests: RecordedRequest[] = [];
+    let existingCheckRun: Readonly<Record<string, unknown>> | null = null;
+    let lookupCount = 0;
+    let createCount = 0;
+    const adapter: GitHubRequestAdapter = {
+      async request(route, parameters) {
+        requests.push({ route, parameters });
+        if (route === 'GET /repos/{owner}/{repo}/commits/{ref}/check-runs') {
+          lookupCount += 1;
+          if (lookupCount === 1) {
+            firstLookupEntered.release();
+            await releaseFirstLookup.wait;
+          }
+          return {
+            data: checkRunListResponse(
+              existingCheckRun === null ? [] : [existingCheckRun],
+            ),
+          };
+        }
+
+        if (route === 'POST /repos/{owner}/{repo}/check-runs') {
+          createCount += 1;
+          existingCheckRun = checkRunResponse(30_001, 'in_progress', null);
+          return { data: existingCheckRun };
+        }
+
+        throw new Error(`Unexpected route: ${route}`);
+      },
+    };
+    const client = clientFor(adapter);
+
+    const first = client.createCheckRun({
+      target: TARGET,
+      detailsUrl: DETAILS_URL,
+    });
+    await firstLookupEntered.wait;
+    const second = client.createCheckRun({
+      target: TARGET,
+      detailsUrl: DETAILS_URL,
+    });
+    await Promise.resolve();
+
+    expect(lookupCount).toBe(1);
+    releaseFirstLookup.release();
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+
+    expect(createCount).toBe(1);
+    expect(
+      requests.filter(
+        (request) => request.route === 'POST /repos/{owner}/{repo}/check-runs',
+      ),
+    ).toHaveLength(1);
+    expect(firstResult.disposition).toBe('created');
+    expect(secondResult).toMatchObject({
+      checkRunId: firstResult.checkRunId,
+      disposition: 'reconciled',
+      externalId: firstResult.externalId,
     });
   });
 

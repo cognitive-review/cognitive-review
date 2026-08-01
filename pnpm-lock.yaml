@@ -170,6 +170,9 @@ importers:
 
   packages/database:
     dependencies:
+      '@cognitive-review/github':
+        specifier: workspace:*
+        version: link:../github
       drizzle-orm:
         specifier: ^0.45.2
         version: 0.45.2(@electric-sql/pglite@0.5.4)(postgres@3.4.9)

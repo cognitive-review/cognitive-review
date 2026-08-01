@@ -322,6 +322,7 @@ function commentReferenceFor(
 }
 
 class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
+  private readonly checkRunLocks = new Map<string, Promise<void>>();
   private readonly commentLocks = new Map<string, Promise<void>>();
 
   constructor(
@@ -338,64 +339,66 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
       'create_check_run',
     );
     const intent = createCognitiveReviewCheckRunIntent(parsed.target);
-    const reconciled = await this.findCheckRun(intent, parsed.detailsUrl);
-    if (reconciled !== null) {
+    return this.withCheckRunLock(intent.externalId, async () => {
+      const reconciled = await this.findCheckRun(intent, parsed.detailsUrl);
+      if (reconciled !== null) {
+        return referenceFor(
+          parsed.target,
+          this.appId,
+          reconciled.id,
+          intent.externalId,
+          'reconciled',
+          reconciled.status,
+          reconciled.conclusion,
+          parsed.detailsUrl,
+        );
+      }
+
+      const data = await this.request(
+        'create_check_run',
+        'POST /repos/{owner}/{repo}/check-runs',
+        {
+          owner: parsed.target.owner,
+          repo: parsed.target.repository,
+          name: COGNITIVE_REVIEW_CHECK_NAME,
+          head_sha: parsed.target.headSha,
+          external_id: intent.externalId,
+          status: 'in_progress',
+          details_url: parsed.detailsUrl,
+          output: {
+            title: 'Generating Cognitive Review quiz',
+            summary: 'Quiz generation in progress',
+          },
+        },
+      );
+      const response = parseProviderResponse(
+        checkRunResponseSchema,
+        data,
+        'create_check_run',
+      );
+
+      this.assertCheckRunResponse(response, {
+        checkRunId: response.id,
+        headSha: parsed.target.headSha,
+        detailsUrl: parsed.detailsUrl,
+        externalId: intent.externalId,
+        appId: this.appId,
+        status: 'in_progress',
+        conclusion: null,
+        operation: 'create_check_run',
+      });
+
       return referenceFor(
         parsed.target,
         this.appId,
-        reconciled.id,
+        response.id,
         intent.externalId,
-        'reconciled',
-        reconciled.status,
-        reconciled.conclusion,
+        'created',
+        'in_progress',
+        null,
         parsed.detailsUrl,
       );
-    }
-
-    const data = await this.request(
-      'create_check_run',
-      'POST /repos/{owner}/{repo}/check-runs',
-      {
-        owner: parsed.target.owner,
-        repo: parsed.target.repository,
-        name: COGNITIVE_REVIEW_CHECK_NAME,
-        head_sha: parsed.target.headSha,
-        external_id: intent.externalId,
-        status: 'in_progress',
-        details_url: parsed.detailsUrl,
-        output: {
-          title: 'Generating Cognitive Review quiz',
-          summary: 'Quiz generation in progress',
-        },
-      },
-    );
-    const response = parseProviderResponse(
-      checkRunResponseSchema,
-      data,
-      'create_check_run',
-    );
-
-    this.assertCheckRunResponse(response, {
-      checkRunId: response.id,
-      headSha: parsed.target.headSha,
-      detailsUrl: parsed.detailsUrl,
-      externalId: intent.externalId,
-      appId: this.appId,
-      status: 'in_progress',
-      conclusion: null,
-      operation: 'create_check_run',
     });
-
-    return referenceFor(
-      parsed.target,
-      this.appId,
-      response.id,
-      intent.externalId,
-      'created',
-      'in_progress',
-      null,
-      parsed.detailsUrl,
-    );
   }
 
   async updateCheckRun(
@@ -904,6 +907,27 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
     } finally {
       if (this.commentLocks.get(key) === completion) {
         this.commentLocks.delete(key);
+      }
+    }
+  }
+
+  private async withCheckRunLock<T>(
+    externalId: string,
+    action: () => Promise<T>,
+  ): Promise<T> {
+    const previous = this.checkRunLocks.get(externalId) ?? Promise.resolve();
+    const result = previous.then(action);
+    const completion = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.checkRunLocks.set(externalId, completion);
+
+    try {
+      return await result;
+    } finally {
+      if (this.checkRunLocks.get(externalId) === completion) {
+        this.checkRunLocks.delete(externalId);
       }
     }
   }

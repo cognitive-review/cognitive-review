@@ -94,6 +94,24 @@ describe('MVP database schema', () => {
   });
 
   it('enforces idempotent GitHub side effects and webhook ingestion', () => {
+    expect(githubCheckRuns.githubCheckRunId.notNull).toBe(false);
+    expect(githubCheckRuns.externalId.notNull).toBe(true);
+    expect(uniqueColumnSets(githubCheckRuns)).toEqual(
+      expect.arrayContaining([
+        ['github_check_run_id'],
+        ['external_id'],
+        ['repository_id', 'pull_request_number', 'head_sha'],
+      ]),
+    );
+    expect(
+      getTableConfig(githubCheckRuns).columns.map((column) => column.name),
+    ).toEqual(
+      expect.arrayContaining([
+        'claim_generation',
+        'lease_owner',
+        'lease_expires_at',
+      ]),
+    );
     expect(uniqueColumnSets(githubComments)).toContainEqual([
       'repository_id',
       'pull_request_number',
