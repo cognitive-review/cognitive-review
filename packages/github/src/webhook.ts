@@ -20,6 +20,7 @@ import {
 } from './schemas';
 import { verifyGitHubWebhookSignature } from './signature';
 import type {
+  GitHubInstallation,
   GitHubInstallationRepositoriesWebhookEvent,
   GitHubInstallationWebhookEvent,
   GitHubPullRequest,
@@ -182,6 +183,7 @@ function normalizePullRequest(
     headSha: pullRequest.head.sha,
     htmlUrl: pullRequest.html_url,
     openedAt: pullRequest.created_at,
+    updatedAt: pullRequest.updated_at,
     closedAt: pullRequest.closed_at,
     mergedAt: pullRequest.merged_at,
   };
@@ -190,12 +192,26 @@ function normalizePullRequest(
 function normalizePullRequestEvent(
   payload: PullRequestPayload,
 ): GitHubPullRequestWebhookEvent {
-  return {
-    event: 'pull_request',
-    action: payload.action,
+  const common = {
     installationId: payload.installation.id,
     repository: normalizeRepository(payload.repository),
     pullRequest: normalizePullRequest(payload.pull_request),
+  };
+
+  if (payload.action === 'synchronize') {
+    return {
+      event: 'pull_request',
+      action: 'synchronize',
+      previousHeadSha: payload.before,
+      ...common,
+    };
+  }
+
+  return {
+    event: 'pull_request',
+    action: payload.action,
+    previousHeadSha: null,
+    ...common,
   };
 }
 
@@ -242,19 +258,25 @@ function normalizeInstallationEvent(
   return {
     event: 'installation',
     action: payload.action,
-    installation: {
-      id: payload.installation.id,
-      account: {
-        id: payload.installation.account.id,
-        login: payload.installation.account.login,
-        type: payload.installation.account.type,
-      },
-      repositorySelection: payload.installation.repository_selection,
-      createdAt: payload.installation.created_at,
-      updatedAt: payload.installation.updated_at,
-      suspendedAt: payload.installation.suspended_at,
-    },
+    installation: normalizeInstallation(payload.installation),
     repositories: payload.repositories.map(normalizeRepositoryReference),
+  };
+}
+
+function normalizeInstallation(
+  installation: InstallationPayload['installation'],
+): GitHubInstallation {
+  return {
+    id: installation.id,
+    account: {
+      id: installation.account.id,
+      login: installation.account.login,
+      type: installation.account.type,
+    },
+    repositorySelection: installation.repository_selection,
+    createdAt: installation.created_at,
+    updatedAt: installation.updated_at,
+    suspendedAt: installation.suspended_at,
   };
 }
 
@@ -264,8 +286,7 @@ function normalizeInstallationRepositoriesEvent(
   return {
     event: 'installation_repositories',
     action: payload.action,
-    installationId: payload.installation.id,
-    repositorySelection: payload.repository_selection,
+    installation: normalizeInstallation(payload.installation),
     addedRepositories: payload.repositories_added.map(
       normalizeRepositoryReference,
     ),

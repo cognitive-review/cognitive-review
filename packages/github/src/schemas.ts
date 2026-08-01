@@ -97,6 +97,7 @@ const pullRequestSchema = z
     head: z.object({ sha: shaSchema }),
     html_url: z.url(),
     created_at: timestampSchema,
+    updated_at: timestampSchema,
     closed_at: timestampSchema.nullable(),
     merged_at: timestampSchema.nullable(),
   })
@@ -135,14 +136,29 @@ export const pullRequestActionSchema = z.enum([
   'closed',
 ]);
 
+const pullRequestPayloadShape = {
+  number: pullRequestNumberSchema,
+  installation: z.object({ id: githubIdSchema }),
+  repository: repositorySchema,
+  pull_request: pullRequestSchema,
+};
+
 export const pullRequestPayloadSchema = z
-  .object({
-    action: pullRequestActionSchema,
-    number: pullRequestNumberSchema,
-    installation: z.object({ id: githubIdSchema }),
-    repository: repositorySchema,
-    pull_request: pullRequestSchema,
-  })
+  .discriminatedUnion('action', [
+    z.object({ action: z.literal('opened'), ...pullRequestPayloadShape }),
+    z.object({ action: z.literal('reopened'), ...pullRequestPayloadShape }),
+    z.object({
+      action: z.literal('ready_for_review'),
+      ...pullRequestPayloadShape,
+    }),
+    z.object({ action: z.literal('closed'), ...pullRequestPayloadShape }),
+    z.object({
+      action: z.literal('synchronize'),
+      before: shaSchema,
+      after: shaSchema,
+      ...pullRequestPayloadShape,
+    }),
+  ])
   .superRefine((payload, context) => {
     if (payload.number !== payload.pull_request.number) {
       context.addIssue({
@@ -174,6 +190,17 @@ export const pullRequestPayloadSchema = z
         code: 'custom',
         path: ['pull_request', 'draft'],
         message: 'ready_for_review requires draft to be false',
+      });
+    }
+
+    if (
+      payload.action === 'synchronize' &&
+      payload.after !== pullRequest.head.sha
+    ) {
+      context.addIssue({
+        code: 'custom',
+        path: ['after'],
+        message: 'synchronize after must match pull_request.head.sha',
       });
     }
   });

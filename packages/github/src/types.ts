@@ -35,20 +35,37 @@ export interface GitHubPullRequest {
   readonly headSha: string;
   readonly htmlUrl: string;
   readonly openedAt: string;
+  readonly updatedAt: string;
   readonly closedAt: string | null;
   readonly mergedAt: string | null;
 }
 
-export type GitHubPullRequestAction =
-  'opened' | 'reopened' | 'synchronize' | 'ready_for_review' | 'closed';
+export type GitHubPullRequestLifecycleAction =
+  'opened' | 'reopened' | 'ready_for_review' | 'closed';
 
-export interface GitHubPullRequestWebhookEvent {
+export type GitHubPullRequestAction =
+  GitHubPullRequestLifecycleAction | 'synchronize';
+
+interface GitHubPullRequestWebhookEventBase {
   readonly event: 'pull_request';
-  readonly action: GitHubPullRequestAction;
   readonly installationId: number;
   readonly repository: GitHubRepository;
   readonly pullRequest: GitHubPullRequest;
 }
+
+export interface GitHubPullRequestLifecycleWebhookEvent extends GitHubPullRequestWebhookEventBase {
+  readonly action: GitHubPullRequestLifecycleAction;
+  readonly previousHeadSha: null;
+}
+
+export interface GitHubPullRequestSynchronizeWebhookEvent extends GitHubPullRequestWebhookEventBase {
+  readonly action: 'synchronize';
+  readonly previousHeadSha: string;
+}
+
+export type GitHubPullRequestWebhookEvent =
+  | GitHubPullRequestLifecycleWebhookEvent
+  | GitHubPullRequestSynchronizeWebhookEvent;
 
 export type GitHubPullRequestReviewAction = 'submitted' | 'dismissed';
 
@@ -73,25 +90,26 @@ export interface GitHubPullRequestReviewWebhookEvent {
 export type GitHubInstallationAction =
   'created' | 'deleted' | 'suspend' | 'unsuspend' | 'new_permissions_accepted';
 
+export interface GitHubInstallation {
+  readonly id: number;
+  readonly account: GitHubAccount;
+  readonly repositorySelection: 'all' | 'selected';
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly suspendedAt: string | null;
+}
+
 export interface GitHubInstallationWebhookEvent {
   readonly event: 'installation';
   readonly action: GitHubInstallationAction;
-  readonly installation: {
-    readonly id: number;
-    readonly account: GitHubAccount;
-    readonly repositorySelection: 'all' | 'selected';
-    readonly createdAt: string;
-    readonly updatedAt: string;
-    readonly suspendedAt: string | null;
-  };
+  readonly installation: GitHubInstallation;
   readonly repositories: readonly GitHubRepositoryReference[];
 }
 
 export interface GitHubInstallationRepositoriesWebhookEvent {
   readonly event: 'installation_repositories';
   readonly action: 'added' | 'removed';
-  readonly installationId: number;
-  readonly repositorySelection: 'all' | 'selected';
+  readonly installation: GitHubInstallation;
   readonly addedRepositories: readonly GitHubRepositoryReference[];
   readonly removedRepositories: readonly GitHubRepositoryReference[];
 }

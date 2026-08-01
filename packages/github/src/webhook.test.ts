@@ -11,8 +11,10 @@ const DELIVERY_ID = '72d3162e-cc78-11e3-81ab-4c9367dc0958';
 const BASE_SHA = 'a'.repeat(40);
 const HEAD_SHA = 'b'.repeat(40);
 const MERGE_SHA = 'c'.repeat(40);
+const PREVIOUS_HEAD_SHA = 'd'.repeat(40);
 const CREATED_AT = '2026-07-30T10:00:00Z';
 const UPDATED_AT = '2026-07-30T10:05:00Z';
+const PULL_REQUEST_UPDATED_AT = '2026-07-30T10:04:00Z';
 
 const nullableTimestamp = (value: string | null): string | null => value;
 
@@ -50,7 +52,7 @@ const installation = {
 };
 
 function pullRequestPayload(action = 'opened') {
-  return {
+  const payload = {
     action,
     number: 42,
     installation: { id: installation.id },
@@ -72,11 +74,20 @@ function pullRequestPayload(action = 'opened') {
       html_url:
         'https://github.example/example-org/synthetic-repository/pull/42',
       created_at: CREATED_AT,
+      updated_at: PULL_REQUEST_UPDATED_AT,
       closed_at: nullableTimestamp(null),
       merged_at: nullableTimestamp(null),
     },
     ignored_secret: 'must-not-cross-the-boundary',
   };
+
+  return action === 'synchronize'
+    ? {
+        ...payload,
+        before: PREVIOUS_HEAD_SHA,
+        after: HEAD_SHA,
+      }
+    : payload;
 }
 
 function reviewPayload(action = 'submitted', state = 'approved') {
@@ -163,6 +174,7 @@ describe('GitHub webhook request boundary', () => {
         webhook: {
           event: 'pull_request',
           action,
+          previousHeadSha: action === 'synchronize' ? PREVIOUS_HEAD_SHA : null,
           installationId: installation.id,
           repository: {
             id: repository.id,
@@ -181,6 +193,7 @@ describe('GitHub webhook request boundary', () => {
             isDraft: action !== 'ready_for_review',
             baseSha: BASE_SHA,
             headSha: HEAD_SHA,
+            updatedAt: PULL_REQUEST_UPDATED_AT,
             author: {
               id: payload.pull_request.user.id,
               login: payload.pull_request.user.login,
@@ -217,6 +230,7 @@ describe('GitHub webhook request boundary', () => {
         webhook: {
           event: 'pull_request',
           action: 'closed',
+          previousHeadSha: null,
           pullRequest: {
             state: expectedState,
             closedAt: UPDATED_AT,
@@ -224,6 +238,80 @@ describe('GitHub webhook request boundary', () => {
           },
         },
       });
+    },
+  );
+
+  it.each([
+    {
+      missingField: 'before',
+      before: undefined,
+      after: HEAD_SHA,
+    },
+    {
+      missingField: 'after',
+      before: PREVIOUS_HEAD_SHA,
+      after: undefined,
+    },
+  ] as const)(
+    'rejects synchronize without $missingField',
+    ({ missingField, before, after }) => {
+      const payload = {
+        ...pullRequestPayload('opened'),
+        action: 'synchronize',
+        before,
+        after,
+      };
+      const error = captureWebhookError(() =>
+        parseFixture('pull_request', payload),
+      );
+
+      expect(error.code).toBe('INVALID_PAYLOAD');
+      expect(error.issues.map((issue) => issue.path)).toContain(missingField);
+    },
+  );
+
+  it('rejects synchronize when after does not match the current PR head', () => {
+    const payload = {
+      ...pullRequestPayload('synchronize'),
+      after: MERGE_SHA,
+    };
+    const error = captureWebhookError(() =>
+      parseFixture('pull_request', payload),
+    );
+
+    expect(error.code).toBe('INVALID_PAYLOAD');
+    expect(error.issues).toContainEqual({
+      path: 'after',
+      message: 'synchronize after must match pull_request.head.sha',
+    });
+  });
+
+  it.each([
+    {
+      invalidField: 'before',
+      before: PREVIOUS_HEAD_SHA.slice(0, 12),
+      after: HEAD_SHA,
+    },
+    {
+      invalidField: 'after',
+      before: PREVIOUS_HEAD_SHA,
+      after: HEAD_SHA.slice(0, 12),
+    },
+  ] as const)(
+    'requires a full SHA in synchronize $invalidField',
+    ({ invalidField, before, after }) => {
+      const payload = {
+        ...pullRequestPayload('opened'),
+        action: 'synchronize',
+        before,
+        after,
+      };
+      const error = captureWebhookError(() =>
+        parseFixture('pull_request', payload),
+      );
+
+      expect(error.code).toBe('INVALID_PAYLOAD');
+      expect(error.issues.map((issue) => issue.path)).toContain(invalidField);
     },
   );
 
@@ -314,15 +402,38 @@ describe('GitHub webhook request boundary', () => {
         repositories_removed: removed,
       });
 
-      expect(result).toMatchObject({
+      expect(result).toEqual({
         disposition: 'process',
+        deliveryId: DELIVERY_ID,
         webhook: {
           event: 'installation_repositories',
           action,
-          installationId: installation.id,
-          repositorySelection: 'selected',
-          addedRepositories: added.map(() => ({ id: repository.id })),
-          removedRepositories: removed.map(() => ({ id: repository.id })),
+          installation: {
+            id: installation.id,
+            account: {
+              id: installation.account.id,
+              login: installation.account.login,
+              type: 'Organization',
+            },
+            repositorySelection: 'selected',
+            createdAt: CREATED_AT,
+            updatedAt: UPDATED_AT,
+            suspendedAt: null,
+          },
+          addedRepositories: added.map(() => ({
+            id: repository.id,
+            owner: repository.owner.login,
+            name: repository.name,
+            fullName: repository.full_name,
+            isPrivate: true,
+          })),
+          removedRepositories: removed.map(() => ({
+            id: repository.id,
+            owner: repository.owner.login,
+            name: repository.name,
+            fullName: repository.full_name,
+            isPrivate: true,
+          })),
         },
       });
     },
