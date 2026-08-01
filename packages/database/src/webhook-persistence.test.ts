@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 import { PGlite } from '@electric-sql/pglite';
@@ -7,13 +7,21 @@ import { drizzle, type PgliteDatabase } from 'drizzle-orm/pglite';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 import * as schema from './schema/index.js';
-import { backgroundJobs, quizzes, webhookDeliveries } from './schema/index.js';
+import {
+  backgroundJobs,
+  githubInstallations,
+  pullRequests,
+  quizzes,
+  repositories,
+  webhookDeliveries,
+} from './schema/index.js';
 import { createGithubWebhookPersistence } from './webhook-persistence.js';
 import {
   InvalidWebhookDeliveryTransitionError,
   type GithubInstallationInput,
   type GithubPullRequestInput,
   type GithubRepositoryInput,
+  type GithubRepositoryReferenceInput,
   type GithubWebhookPersistence,
   type PersistPullRequestWebhookOutcome,
   type RelevantPullRequestAction,
@@ -22,7 +30,9 @@ import {
 const FIRST_HEAD_SHA = 'a'.repeat(40);
 const SECOND_HEAD_SHA = 'b'.repeat(40);
 const BASE_SHA = 'c'.repeat(40);
+const EARLIER_HEAD_SHA = 'd'.repeat(40);
 const INSTALLED_AT = new Date('2026-07-01T09:00:00.000Z');
+const OPENED_GITHUB_UPDATED_AT = new Date('2026-08-01T09:45:00.000Z');
 
 let currentTime = new Date('2026-08-01T10:00:00.000Z');
 let pglite: PGlite;
@@ -39,7 +49,7 @@ function installation(
     accountType: 'Organization',
     status: 'ACTIVE',
     installedAt: INSTALLED_AT,
-    statusChangedAt: INSTALLED_AT,
+    githubUpdatedAt: INSTALLED_AT,
     ...overrides,
   };
 }
@@ -56,6 +66,19 @@ function repository(
     defaultBranch: 'main',
     isPrivate: true,
     isArchived: false,
+    ...overrides,
+  };
+}
+
+function repositoryReference(
+  overrides: Partial<GithubRepositoryReferenceInput> = {},
+): GithubRepositoryReferenceInput {
+  return {
+    githubRepositoryId: 30_001n,
+    owner: 'synthetic-org',
+    name: 'review-service',
+    fullName: 'synthetic-org/review-service',
+    isPrivate: true,
     ...overrides,
   };
 }
@@ -78,6 +101,8 @@ function pullRequest(
     openedAt: new Date('2026-08-01T09:30:00.000Z'),
     closedAt: null,
     mergedAt: null,
+    githubUpdatedAt: OPENED_GITHUB_UPDATED_AT,
+    previousHeadSha: null,
     ...overrides,
   };
 }
@@ -85,10 +110,11 @@ function pullRequest(
 async function beginDelivery(
   githubDeliveryId: string,
   action = 'opened',
+  event = 'pull_request',
 ): Promise<void> {
   await persistence.recordWebhookDelivery({
     githubDeliveryId,
-    event: 'pull_request',
+    event,
     action,
   });
   await persistence.transitionWebhookDelivery({
@@ -101,27 +127,40 @@ async function persistPullRequestEvent(
   githubDeliveryId: string,
   action: RelevantPullRequestAction,
   pullRequestInput: GithubPullRequestInput = pullRequest(),
-): Promise<PersistPullRequestWebhookOutcome> {
+): Promise<Extract<PersistPullRequestWebhookOutcome, { kind: 'processed' }>> {
+  await persistence.upsertGithubInstallation(installation());
   await beginDelivery(githubDeliveryId, action);
-  return persistence.persistPullRequestWebhook({
+  const outcome = await persistence.persistPullRequestWebhook({
     githubDeliveryId,
+    githubInstallationId: installation().githubInstallationId,
     action,
-    installation: installation(),
     repository: repository(),
     pullRequest: pullRequestInput,
   });
+
+  if (outcome.kind !== 'processed') {
+    throw new Error(`Expected processed outcome, received ${outcome.kind}`);
+  }
+
+  return outcome;
 }
 
 beforeAll(async () => {
   pglite = new PGlite();
-  const migration = await readFile(
-    resolve(__dirname, '../migrations/0000_initial_schema.sql'),
-    'utf8',
-  );
+  const migrationsDirectory = resolve(__dirname, '../migrations');
+  const migrationFiles = (await readdir(migrationsDirectory))
+    .filter((file) => /^\d{4}_.+\.sql$/.test(file))
+    .sort();
 
-  for (const statement of migration.split('--> statement-breakpoint')) {
-    if (statement.trim().length > 0) {
-      await pglite.exec(statement);
+  for (const migrationFile of migrationFiles) {
+    const migration = await readFile(
+      resolve(migrationsDirectory, migrationFile),
+      'utf8',
+    );
+    for (const statement of migration.split('--> statement-breakpoint')) {
+      if (statement.trim().length > 0) {
+        await pglite.exec(statement);
+      }
     }
   }
 
@@ -240,22 +279,29 @@ describe('webhook delivery persistence', () => {
 
 describe('normalized GitHub entity upserts', () => {
   it('updates repeated installation, repository, and pull request inputs by immutable IDs', async () => {
-    const activeInstallation =
+    const activeInstallationOutcome =
       await persistence.upsertGithubInstallation(installation());
+    expect(activeInstallationOutcome.kind).toBe('created');
+    const activeInstallation = activeInstallationOutcome.installation;
     const initialRepository =
       await persistence.upsertInstallationRepository(repository());
-    const initialPullRequest =
+    const initialPullRequestOutcome =
       await persistence.upsertPullRequest(pullRequest());
+    expect(initialPullRequestOutcome.kind).toBe('created');
+    const initialPullRequest = initialPullRequestOutcome.pullRequest;
 
     currentTime = new Date('2026-08-01T11:00:00.000Z');
     const suspendedAt = new Date('2026-08-01T10:59:00.000Z');
-    const suspendedInstallation = await persistence.upsertGithubInstallation(
-      installation({
-        accountLogin: 'synthetic-org-renamed',
-        status: 'SUSPENDED',
-        statusChangedAt: suspendedAt,
-      }),
-    );
+    const suspendedInstallationOutcome =
+      await persistence.upsertGithubInstallation(
+        installation({
+          accountLogin: 'synthetic-org-renamed',
+          status: 'SUSPENDED',
+          githubUpdatedAt: suspendedAt,
+        }),
+      );
+    expect(suspendedInstallationOutcome.kind).toBe('updated');
+    const suspendedInstallation = suspendedInstallationOutcome.installation;
     const updatedRepository = await persistence.upsertInstallationRepository(
       repository({
         owner: 'synthetic-org-renamed',
@@ -263,13 +309,16 @@ describe('normalized GitHub entity upserts', () => {
         isArchived: true,
       }),
     );
-    const updatedPullRequest = await persistence.upsertPullRequest(
+    const updatedPullRequestOutcome = await persistence.upsertPullRequest(
       pullRequest({
         title: 'Update synthetic review behavior',
         baseSha: SECOND_HEAD_SHA,
         headSha: BASE_SHA,
+        githubUpdatedAt: new Date('2026-08-01T10:30:00.000Z'),
       }),
     );
+    expect(updatedPullRequestOutcome.kind).toBe('updated');
+    const updatedPullRequest = updatedPullRequestOutcome.pullRequest;
 
     expect(suspendedInstallation.githubInstallationId).toBe(
       activeInstallation.githubInstallationId,
@@ -293,16 +342,227 @@ describe('normalized GitHub entity upserts', () => {
     });
 
     const deletedAt = new Date('2026-08-01T11:30:00.000Z');
-    const deletedInstallation = await persistence.upsertGithubInstallation(
-      installation({
-        status: 'DELETED',
-        statusChangedAt: deletedAt,
-      }),
-    );
+    const deletedInstallationOutcome =
+      await persistence.upsertGithubInstallation(
+        installation({
+          status: 'DELETED',
+          githubUpdatedAt: deletedAt,
+        }),
+      );
+    expect(deletedInstallationOutcome.kind).toBe('updated');
+    const deletedInstallation = deletedInstallationOutcome.installation;
     expect(deletedInstallation).toMatchObject({
       status: 'DELETED',
-      suspendedAt: null,
+      suspendedAt,
       deletedAt,
+    });
+  });
+});
+
+describe('installation repository access', () => {
+  it('persists installation-created repositories, revokes removals, and restores additions', async () => {
+    await beginDelivery(
+      'delivery-installation-created',
+      'created',
+      'installation',
+    );
+    const created = await persistence.persistInstallationWebhook({
+      githubDeliveryId: 'delivery-installation-created',
+      installation: installation(),
+      repositories: [repositoryReference()],
+    });
+
+    expect(created.kind).toBe('processed');
+    expect(created.delivery.status).toBe('PROCESSED');
+    expect(created.repositoryOutcomes).toHaveLength(1);
+    expect(created.repositoryOutcomes[0]).toMatchObject({
+      kind: 'created',
+      requestedAccess: 'ACTIVE',
+      repository: {
+        githubRepositoryId: repositoryReference().githubRepositoryId,
+        defaultBranch: null,
+        isArchived: false,
+        accessRevokedAt: null,
+        accessUpdatedAt: INSTALLED_AT,
+      },
+    });
+
+    currentTime = new Date('2026-08-01T10:10:00.000Z');
+    const removedGithubUpdatedAt = new Date('2026-08-01T10:09:00.000Z');
+    await beginDelivery(
+      'delivery-installation-repository-removed',
+      'removed',
+      'installation_repositories',
+    );
+    const removed = await persistence.persistInstallationRepositoriesWebhook({
+      githubDeliveryId: 'delivery-installation-repository-removed',
+      action: 'removed',
+      installation: installation({
+        githubUpdatedAt: removedGithubUpdatedAt,
+      }),
+      addedRepositories: [],
+      removedRepositories: [
+        repositoryReference(),
+        repositoryReference({
+          githubRepositoryId: 30_002n,
+          name: 'unknown-service',
+          fullName: 'synthetic-org/unknown-service',
+        }),
+      ],
+    });
+
+    expect(removed.kind).toBe('processed');
+    expect(removed.repositoryOutcomes).toHaveLength(2);
+    const revokedExisting = removed.repositoryOutcomes.find(
+      (outcome) => outcome.repository.githubRepositoryId === 30_001n,
+    );
+    expect(revokedExisting).toMatchObject({
+      requestedAccess: 'REVOKED',
+      repository: {
+        accessRevokedAt: removedGithubUpdatedAt,
+        accessUpdatedAt: removedGithubUpdatedAt,
+      },
+    });
+    const revokedUnknown = removed.repositoryOutcomes.find(
+      (outcome) => outcome.repository.githubRepositoryId === 30_002n,
+    );
+    expect(revokedUnknown).toMatchObject({
+      kind: 'created',
+      requestedAccess: 'REVOKED',
+      repository: {
+        accessRevokedAt: removedGithubUpdatedAt,
+      },
+    });
+
+    const metadataRefresh = await persistence.upsertInstallationRepository(
+      repository({ defaultBranch: 'trunk' }),
+    );
+    expect(metadataRefresh).toMatchObject({
+      defaultBranch: 'trunk',
+      accessRevokedAt: removedGithubUpdatedAt,
+      accessUpdatedAt: removedGithubUpdatedAt,
+    });
+
+    currentTime = new Date('2026-08-01T10:12:00.000Z');
+    await beginDelivery(
+      'delivery-installation-repository-delayed-add',
+      'added',
+      'installation_repositories',
+    );
+    const delayedAdd = await persistence.persistInstallationRepositoriesWebhook(
+      {
+        githubDeliveryId: 'delivery-installation-repository-delayed-add',
+        action: 'added',
+        installation: installation({
+          githubUpdatedAt: new Date('2026-08-01T10:05:00.000Z'),
+        }),
+        addedRepositories: [repositoryReference()],
+        removedRepositories: [],
+      },
+    );
+    expect(delayedAdd).toMatchObject({
+      kind: 'ignored_stale',
+      reason: 'GITHUB_UPDATED_AT_OLDER',
+      delivery: { status: 'IGNORED' },
+      installation: { githubUpdatedAt: removedGithubUpdatedAt },
+    });
+
+    currentTime = new Date('2026-08-01T10:15:00.000Z');
+    const addedGithubUpdatedAt = new Date('2026-08-01T10:14:00.000Z');
+    await beginDelivery(
+      'delivery-installation-repository-added',
+      'added',
+      'installation_repositories',
+    );
+    const added = await persistence.persistInstallationRepositoriesWebhook({
+      githubDeliveryId: 'delivery-installation-repository-added',
+      action: 'added',
+      installation: installation({
+        githubUpdatedAt: addedGithubUpdatedAt,
+      }),
+      addedRepositories: [repositoryReference()],
+      removedRepositories: [],
+    });
+
+    expect(added.kind).toBe('processed');
+    expect(added.repositoryOutcomes).toHaveLength(1);
+    expect(added.repositoryOutcomes[0]).toMatchObject({
+      kind: 'updated',
+      requestedAccess: 'ACTIVE',
+      repository: {
+        accessRevokedAt: null,
+        accessUpdatedAt: addedGithubUpdatedAt,
+      },
+    });
+
+    const [persistedRepository] = await database
+      .select()
+      .from(repositories)
+      .where(
+        eq(
+          repositories.githubRepositoryId,
+          repositoryReference().githubRepositoryId,
+        ),
+      );
+    expect(persistedRepository?.accessRevokedAt).toBeNull();
+  });
+
+  it('keeps a newer deleted installation terminal when an older active event arrives', async () => {
+    await beginDelivery(
+      'delivery-installation-active',
+      'created',
+      'installation',
+    );
+    await persistence.persistInstallationWebhook({
+      githubDeliveryId: 'delivery-installation-active',
+      installation: installation(),
+      repositories: [],
+    });
+
+    const deletedGithubUpdatedAt = new Date('2026-08-01T11:00:00.000Z');
+    await beginDelivery(
+      'delivery-installation-deleted',
+      'deleted',
+      'installation',
+    );
+    const deleted = await persistence.persistInstallationWebhook({
+      githubDeliveryId: 'delivery-installation-deleted',
+      installation: installation({
+        status: 'DELETED',
+        githubUpdatedAt: deletedGithubUpdatedAt,
+      }),
+      repositories: [],
+    });
+    expect(deleted).toMatchObject({
+      kind: 'processed',
+      installation: {
+        status: 'DELETED',
+        deletedAt: deletedGithubUpdatedAt,
+      },
+    });
+
+    await beginDelivery(
+      'delivery-installation-delayed-active',
+      'unsuspend',
+      'installation',
+    );
+    const delayedActive = await persistence.persistInstallationWebhook({
+      githubDeliveryId: 'delivery-installation-delayed-active',
+      installation: installation({
+        status: 'ACTIVE',
+        githubUpdatedAt: new Date('2026-08-01T10:30:00.000Z'),
+      }),
+      repositories: [],
+    });
+
+    expect(delayedActive).toMatchObject({
+      kind: 'ignored_stale',
+      reason: 'GITHUB_UPDATED_AT_OLDER',
+      delivery: { status: 'IGNORED' },
+      installation: {
+        status: 'DELETED',
+        deletedAt: deletedGithubUpdatedAt,
+      },
     });
   });
 });
@@ -317,6 +577,7 @@ describe('pull request webhook transaction', () => {
     const repeated = await persistPullRequestEvent(
       'delivery-same-head-sync',
       'synchronize',
+      pullRequest({ previousHeadSha: FIRST_HEAD_SHA }),
     );
 
     expect(opened.job).toMatchObject({
@@ -362,7 +623,11 @@ describe('pull request webhook transaction', () => {
     const synchronized = await persistPullRequestEvent(
       'delivery-new-head-sync',
       'synchronize',
-      pullRequest({ headSha: SECOND_HEAD_SHA }),
+      pullRequest({
+        headSha: SECOND_HEAD_SHA,
+        previousHeadSha: FIRST_HEAD_SHA,
+        githubUpdatedAt: new Date('2026-08-01T09:50:00.000Z'),
+      }),
     );
 
     expect(synchronized.pullRequest.headSha).toBe(SECOND_HEAD_SHA);
@@ -399,6 +664,133 @@ describe('pull request webhook transaction', () => {
       status: 'SUPERSEDED',
       supersededAt: currentTime,
     });
+  });
+
+  it('keeps head B current when delayed synchronize deliveries describe older transitions', async () => {
+    await persistPullRequestEvent('delivery-order-opened-a', 'opened');
+    const synchronizedToB = await persistPullRequestEvent(
+      'delivery-order-sync-b',
+      'synchronize',
+      pullRequest({
+        headSha: SECOND_HEAD_SHA,
+        previousHeadSha: FIRST_HEAD_SHA,
+        githubUpdatedAt: new Date('2026-08-01T09:50:00.000Z'),
+      }),
+    );
+    if (synchronizedToB.job.kind !== 'scheduled') {
+      throw new Error('Expected head B generation to be scheduled');
+    }
+
+    const [currentQuiz] = await database
+      .insert(quizzes)
+      .values({
+        repositoryId: synchronizedToB.repository.id,
+        pullRequestNumber: synchronizedToB.pullRequest.number,
+        baseSha: BASE_SHA,
+        headSha: SECOND_HEAD_SHA,
+        status: 'READY',
+        passingScore: 80,
+        questionCount: 5,
+        model: 'synthetic/model',
+      })
+      .returning();
+
+    const duplicateAtoB = await persistPullRequestEvent(
+      'delivery-order-delayed-duplicate-b',
+      'synchronize',
+      pullRequest({
+        headSha: SECOND_HEAD_SHA,
+        previousHeadSha: FIRST_HEAD_SHA,
+        githubUpdatedAt: new Date('2026-08-01T09:52:00.000Z'),
+      }),
+    );
+    expect(duplicateAtoB.pullRequestDisposition).toBe('idempotent');
+    expect(duplicateAtoB.job).toMatchObject({
+      kind: 'scheduled',
+      disposition: 'already_exists',
+    });
+
+    currentTime = new Date('2026-08-01T10:05:00.000Z');
+    await beginDelivery('delivery-order-delayed-stale-a', 'synchronize');
+    const stale = await persistence.persistPullRequestWebhook({
+      githubDeliveryId: 'delivery-order-delayed-stale-a',
+      githubInstallationId: installation().githubInstallationId,
+      action: 'synchronize',
+      repository: repository(),
+      pullRequest: pullRequest({
+        headSha: FIRST_HEAD_SHA,
+        previousHeadSha: EARLIER_HEAD_SHA,
+        githubUpdatedAt: new Date('2026-08-01T09:48:00.000Z'),
+      }),
+    });
+
+    expect(stale).toMatchObject({
+      kind: 'ignored_stale',
+      reason: 'GITHUB_UPDATED_AT_OLDER',
+      delivery: { status: 'IGNORED' },
+      pullRequest: {
+        headSha: SECOND_HEAD_SHA,
+        githubUpdatedAt: new Date('2026-08-01T09:52:00.000Z'),
+      },
+    });
+
+    await beginDelivery('delivery-order-conflicting-transition', 'synchronize');
+    const conflicting = await persistence.persistPullRequestWebhook({
+      githubDeliveryId: 'delivery-order-conflicting-transition',
+      githubInstallationId: installation().githubInstallationId,
+      action: 'synchronize',
+      repository: repository(),
+      pullRequest: pullRequest({
+        headSha: FIRST_HEAD_SHA,
+        previousHeadSha: EARLIER_HEAD_SHA,
+        githubUpdatedAt: new Date('2026-08-01T09:55:00.000Z'),
+      }),
+    });
+    expect(conflicting).toMatchObject({
+      kind: 'ignored_stale',
+      reason: 'HEAD_TRANSITION_CONFLICT',
+      delivery: { status: 'IGNORED' },
+    });
+
+    await beginDelivery('delivery-order-delayed-ready', 'ready_for_review');
+    const delayedLifecycle = await persistence.persistPullRequestWebhook({
+      githubDeliveryId: 'delivery-order-delayed-ready',
+      githubInstallationId: installation().githubInstallationId,
+      action: 'ready_for_review',
+      repository: repository(),
+      pullRequest: pullRequest({
+        githubUpdatedAt: new Date('2026-08-01T09:51:00.000Z'),
+      }),
+    });
+    expect(delayedLifecycle).toMatchObject({
+      kind: 'ignored_stale',
+      reason: 'GITHUB_UPDATED_AT_OLDER',
+      delivery: { status: 'IGNORED' },
+    });
+
+    const [persistedPullRequest] = await database.select().from(pullRequests);
+    expect(persistedPullRequest?.headSha).toBe(SECOND_HEAD_SHA);
+
+    const jobs = await database
+      .select()
+      .from(backgroundJobs)
+      .orderBy(asc(backgroundJobs.createdAt));
+    expect(jobs.map((job) => [job.headSha, job.status])).toEqual([
+      [FIRST_HEAD_SHA, 'SUPERSEDED'],
+      [SECOND_HEAD_SHA, 'PENDING'],
+    ]);
+    expect(jobs[1]?.id).toBe(synchronizedToB.job.job.id);
+
+    const [persistedCurrentQuiz] = await database
+      .select()
+      .from(quizzes)
+      .where(
+        eq(
+          quizzes.id,
+          currentQuiz?.id ?? '00000000-0000-0000-0000-000000000000',
+        ),
+      );
+    expect(persistedCurrentQuiz?.status).toBe('READY');
   });
 
   it('supersedes active generation without creating work when the PR closes', async () => {
@@ -443,6 +835,7 @@ describe('pull request webhook transaction', () => {
       pullRequest({
         state: 'CLOSED',
         closedAt,
+        githubUpdatedAt: closedAt,
       }),
     );
 
@@ -475,7 +868,9 @@ describe('pull request webhook transaction', () => {
     const reopened = await persistPullRequestEvent(
       'delivery-close-reopened',
       'reopened',
-      pullRequest(),
+      pullRequest({
+        githubUpdatedAt: new Date('2026-08-01T10:03:30.000Z'),
+      }),
     );
     expect(reopened.job).toMatchObject({
       kind: 'scheduled',
@@ -501,8 +896,8 @@ describe('pull request webhook transaction', () => {
     await expect(
       persistence.persistPullRequestWebhook({
         githubDeliveryId,
+        githubInstallationId: installation().githubInstallationId,
         action: 'opened',
-        installation: installation(),
         repository: repository(),
         pullRequest: pullRequest(),
       }),
@@ -513,5 +908,28 @@ describe('pull request webhook transaction', () => {
     ).rejects.toMatchObject({
       code: 'GITHUB_INSTALLATION_NOT_FOUND',
     });
+  });
+
+  it('requires the payload installation ID to reference persisted account metadata', async () => {
+    const githubDeliveryId = 'delivery-missing-installation';
+    await beginDelivery(githubDeliveryId);
+
+    await expect(
+      persistence.persistPullRequestWebhook({
+        githubDeliveryId,
+        githubInstallationId: installation().githubInstallationId,
+        action: 'opened',
+        repository: repository(),
+        pullRequest: pullRequest(),
+      }),
+    ).rejects.toMatchObject({
+      code: 'GITHUB_INSTALLATION_NOT_FOUND',
+    });
+
+    expect(await database.select().from(githubInstallations)).toHaveLength(0);
+    expect(await database.select().from(repositories)).toHaveLength(0);
+    expect(await database.select().from(pullRequests)).toHaveLength(0);
+    const [delivery] = await database.select().from(webhookDeliveries);
+    expect(delivery?.status).toBe('PROCESSING');
   });
 });

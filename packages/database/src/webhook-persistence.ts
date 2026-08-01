@@ -21,9 +21,11 @@ import {
   WebhookPersistenceError,
   type GenerateQuizJobDisposition,
   type GenerateQuizJobReconciliation,
+  type GithubInstallationIgnoredReason,
   type GithubInstallationInput,
   type GithubPullRequestInput,
   type GithubRepositoryInput,
+  type GithubRepositoryReferenceInput,
   type GithubWebhookPersistence,
   type PersistInstallationRepositoriesWebhookInput,
   type PersistInstallationRepositoriesWebhookOutcome,
@@ -35,6 +37,11 @@ import {
   type ReconcileGenerateQuizJobInput,
   type RecordWebhookDeliveryInput,
   type RecordWebhookDeliveryOutcome,
+  type RepositoryAccessMutationOutcome,
+  type RepositoryAccessState,
+  type StalePullRequestReason,
+  type UpsertGithubInstallationOutcome,
+  type UpsertPullRequestOutcome,
   type WebhookDeliveryTransitionInput,
 } from './webhook-persistence.types.js';
 
@@ -102,7 +109,7 @@ const githubInstallationInputSchema: z.ZodType<GithubInstallationInput> = z
     accountType: z.string().trim().min(1).max(32),
     status: z.enum(['ACTIVE', 'SUSPENDED', 'DELETED']),
     installedAt: z.date(),
-    statusChangedAt: z.date(),
+    githubUpdatedAt: z.date(),
   })
   .strict();
 
@@ -128,6 +135,26 @@ const githubRepositoryInputSchema: z.ZodType<GithubRepositoryInput> = z
     }
   });
 
+const githubRepositoryReferenceInputSchema: z.ZodType<GithubRepositoryReferenceInput> =
+  z
+    .object({
+      githubRepositoryId: githubIdSchema,
+      owner: shortMetadataSchema,
+      name: shortMetadataSchema,
+      fullName: z.string().trim().min(1).max(512),
+      isPrivate: z.boolean(),
+    })
+    .strict()
+    .superRefine((repository, context) => {
+      if (repository.fullName !== `${repository.owner}/${repository.name}`) {
+        context.addIssue({
+          code: 'custom',
+          message: 'fullName must match owner/name',
+          path: ['fullName'],
+        });
+      }
+    });
+
 const githubPullRequestInputSchema: z.ZodType<GithubPullRequestInput> = z
   .object({
     githubRepositoryId: githubIdSchema,
@@ -144,6 +171,8 @@ const githubPullRequestInputSchema: z.ZodType<GithubPullRequestInput> = z
     openedAt: z.date(),
     closedAt: z.date().nullable(),
     mergedAt: z.date().nullable(),
+    githubUpdatedAt: z.date(),
+    previousHeadSha: shaSchema.nullable(),
   })
   .strict()
   .superRefine((pullRequest, context) => {
@@ -196,6 +225,7 @@ const persistInstallationWebhookInputSchema: z.ZodType<PersistInstallationWebhoo
     .object({
       githubDeliveryId: githubDeliveryIdSchema,
       installation: githubInstallationInputSchema,
+      repositories: z.array(githubRepositoryReferenceInputSchema),
     })
     .strict();
 
@@ -203,39 +233,43 @@ const persistInstallationRepositoriesWebhookInputSchema: z.ZodType<PersistInstal
   z
     .object({
       githubDeliveryId: githubDeliveryIdSchema,
+      action: z.enum(['added', 'removed']),
       installation: githubInstallationInputSchema,
-      repositories: z.array(githubRepositoryInputSchema),
+      addedRepositories: z.array(githubRepositoryReferenceInputSchema),
+      removedRepositories: z.array(githubRepositoryReferenceInputSchema),
     })
     .strict()
     .superRefine((input, context) => {
-      input.repositories.forEach((repository, index) => {
-        if (
-          repository.githubInstallationId !==
-          input.installation.githubInstallationId
-        ) {
-          context.addIssue({
-            code: 'custom',
-            message: 'Repository installation ID does not match installation',
-            path: ['repositories', index, 'githubInstallationId'],
-          });
-        }
-      });
+      if (input.action === 'added' && input.removedRepositories.length > 0) {
+        context.addIssue({
+          code: 'custom',
+          message: 'An added event cannot contain removed repositories',
+          path: ['removedRepositories'],
+        });
+      }
+
+      if (input.action === 'removed' && input.addedRepositories.length > 0) {
+        context.addIssue({
+          code: 'custom',
+          message: 'A removed event cannot contain added repositories',
+          path: ['addedRepositories'],
+        });
+      }
     });
 
 const persistPullRequestWebhookInputSchema: z.ZodType<PersistPullRequestWebhookInput> =
   z
     .object({
       githubDeliveryId: githubDeliveryIdSchema,
+      githubInstallationId: githubIdSchema,
       action: relevantPullRequestActionSchema,
-      installation: githubInstallationInputSchema,
       repository: githubRepositoryInputSchema,
       pullRequest: githubPullRequestInputSchema,
     })
     .strict()
     .superRefine((input, context) => {
       if (
-        input.repository.githubInstallationId !==
-        input.installation.githubInstallationId
+        input.repository.githubInstallationId !== input.githubInstallationId
       ) {
         context.addIssue({
           code: 'custom',
@@ -262,6 +296,16 @@ const persistPullRequestWebhookInputSchema: z.ZodType<PersistPullRequestWebhookI
           code: 'custom',
           message: 'Pull request action and lifecycle state do not match',
           path: ['pullRequest', 'state'],
+        });
+      }
+
+      const isSynchronize = input.action === 'synchronize';
+      if (isSynchronize !== (input.pullRequest.previousHeadSha !== null)) {
+        context.addIssue({
+          code: 'custom',
+          message:
+            'previousHeadSha is required only for synchronize transitions',
+          path: ['pullRequest', 'previousHeadSha'],
         });
       }
     });
@@ -410,7 +454,10 @@ async function transitionWebhookDelivery<TQueryResult extends PgQueryResultHKT>(
   );
 }
 
-function installationLifecycleTimestamps(input: GithubInstallationInput): {
+function installationLifecycleTimestamps(
+  input: GithubInstallationInput,
+  current: GithubInstallation | undefined,
+): {
   suspendedAt: Date | null;
   deletedAt: Date | null;
 } {
@@ -418,18 +465,90 @@ function installationLifecycleTimestamps(input: GithubInstallationInput): {
     case 'ACTIVE':
       return { suspendedAt: null, deletedAt: null };
     case 'SUSPENDED':
-      return { suspendedAt: input.statusChangedAt, deletedAt: null };
+      return { suspendedAt: input.githubUpdatedAt, deletedAt: null };
     case 'DELETED':
-      return { suspendedAt: null, deletedAt: input.statusChangedAt };
+      return {
+        suspendedAt: current?.suspendedAt ?? null,
+        deletedAt: input.githubUpdatedAt,
+      };
   }
 }
 
-async function upsertGithubInstallation<TQueryResult extends PgQueryResultHKT>(
+async function findInstallationForUpdate<TQueryResult extends PgQueryResultHKT>(
+  database: WebhookDatabase<TQueryResult>,
+  githubInstallationId: bigint,
+): Promise<GithubInstallation | undefined> {
+  const [installation] = await database
+    .select()
+    .from(githubInstallations)
+    .where(eq(githubInstallations.githubInstallationId, githubInstallationId))
+    .limit(1)
+    .for('update');
+
+  return installation;
+}
+
+function isSameInstallationSnapshot(
+  current: GithubInstallation,
+  input: GithubInstallationInput,
+): boolean {
+  return (
+    current.githubInstallationId === input.githubInstallationId &&
+    current.githubAccountId === input.githubAccountId &&
+    current.accountLogin === input.accountLogin &&
+    current.accountType === input.accountType &&
+    current.status === input.status &&
+    datesEqual(current.installedAt, input.installedAt) &&
+    datesEqual(current.githubUpdatedAt, input.githubUpdatedAt)
+  );
+}
+
+function decideInstallationTransition(
+  current: GithubInstallation,
+  input: GithubInstallationInput,
+):
+  | { kind: 'updated' | 'idempotent' }
+  | { kind: 'ignored_stale'; reason: GithubInstallationIgnoredReason } {
+  const currentGithubUpdatedAt = current.githubUpdatedAt?.getTime();
+  const incomingGithubUpdatedAt = input.githubUpdatedAt.getTime();
+
+  if (
+    currentGithubUpdatedAt !== undefined &&
+    incomingGithubUpdatedAt < currentGithubUpdatedAt
+  ) {
+    return { kind: 'ignored_stale', reason: 'GITHUB_UPDATED_AT_OLDER' };
+  }
+
+  if (
+    currentGithubUpdatedAt !== undefined &&
+    incomingGithubUpdatedAt === currentGithubUpdatedAt
+  ) {
+    if (isSameInstallationSnapshot(current, input)) {
+      return { kind: 'idempotent' };
+    }
+
+    return {
+      kind: 'ignored_stale',
+      reason: 'GITHUB_UPDATED_AT_TIE_CONFLICT',
+    };
+  }
+
+  if (current.status === 'DELETED' && input.status !== 'DELETED') {
+    return {
+      kind: 'ignored_stale',
+      reason: 'DELETED_INSTALLATION_TERMINAL',
+    };
+  }
+
+  return { kind: 'updated' };
+}
+
+async function insertGithubInstallation<TQueryResult extends PgQueryResultHKT>(
   database: WebhookDatabase<TQueryResult>,
   input: GithubInstallationInput,
   now: Date,
-): Promise<GithubInstallation> {
-  const lifecycle = installationLifecycleTimestamps(input);
+): Promise<GithubInstallation | undefined> {
+  const lifecycle = installationLifecycleTimestamps(input, undefined);
   const [installation] = await database
     .insert(githubInstallations)
     .values({
@@ -441,24 +560,89 @@ async function upsertGithubInstallation<TQueryResult extends PgQueryResultHKT>(
       installedAt: input.installedAt,
       suspendedAt: lifecycle.suspendedAt,
       deletedAt: lifecycle.deletedAt,
+      githubUpdatedAt: input.githubUpdatedAt,
       updatedAt: now,
     })
-    .onConflictDoUpdate({
+    .onConflictDoNothing({
       target: githubInstallations.githubInstallationId,
-      set: {
-        githubAccountId: input.githubAccountId,
-        accountLogin: input.accountLogin,
-        accountType: input.accountType,
-        status: input.status,
-        installedAt: input.installedAt,
-        suspendedAt: lifecycle.suspendedAt,
-        deletedAt: lifecycle.deletedAt,
-        updatedAt: now,
-      },
     })
     .returning();
 
-  return requireRow(installation, 'GitHub installation upsert returned no row');
+  return installation;
+}
+
+async function updateGithubInstallation<TQueryResult extends PgQueryResultHKT>(
+  database: WebhookDatabase<TQueryResult>,
+  current: GithubInstallation,
+  input: GithubInstallationInput,
+  now: Date,
+): Promise<GithubInstallation> {
+  const lifecycle = installationLifecycleTimestamps(input, current);
+  const [installation] = await database
+    .update(githubInstallations)
+    .set({
+      githubAccountId: input.githubAccountId,
+      accountLogin: input.accountLogin,
+      accountType: input.accountType,
+      status: input.status,
+      installedAt: input.installedAt,
+      suspendedAt: lifecycle.suspendedAt,
+      deletedAt: lifecycle.deletedAt,
+      githubUpdatedAt: input.githubUpdatedAt,
+      updatedAt: now,
+    })
+    .where(
+      eq(
+        githubInstallations.githubInstallationId,
+        current.githubInstallationId,
+      ),
+    )
+    .returning();
+
+  return requireRow(installation, 'GitHub installation update returned no row');
+}
+
+async function persistGithubInstallationTransition<
+  TQueryResult extends PgQueryResultHKT,
+>(
+  database: WebhookDatabase<TQueryResult>,
+  input: GithubInstallationInput,
+  now: Date,
+): Promise<UpsertGithubInstallationOutcome> {
+  let current = await findInstallationForUpdate(
+    database,
+    input.githubInstallationId,
+  );
+
+  if (current === undefined) {
+    const inserted = await insertGithubInstallation(database, input, now);
+    if (inserted !== undefined) {
+      return { kind: 'created', installation: inserted };
+    }
+
+    current = requireRow(
+      await findInstallationForUpdate(database, input.githubInstallationId),
+      'Conflicting GitHub installation could not be loaded',
+    );
+  }
+
+  const decision = decideInstallationTransition(current, input);
+  if (decision.kind === 'ignored_stale') {
+    return {
+      kind: 'ignored_stale',
+      reason: decision.reason,
+      installation: current,
+    };
+  }
+
+  if (decision.kind === 'idempotent') {
+    return { kind: 'idempotent', installation: current };
+  }
+
+  return {
+    kind: 'updated',
+    installation: await updateGithubInstallation(database, current, input, now),
+  };
 }
 
 async function requireInstallation<TQueryResult extends PgQueryResultHKT>(
@@ -471,6 +655,26 @@ async function requireInstallation<TQueryResult extends PgQueryResultHKT>(
     .where(eq(githubInstallations.githubInstallationId, githubInstallationId))
     .limit(1);
 
+  if (installation !== undefined) {
+    return installation;
+  }
+
+  throw new WebhookPersistenceError(
+    'GITHUB_INSTALLATION_NOT_FOUND',
+    'The GitHub installation must be persisted before its repositories',
+  );
+}
+
+async function requireInstallationForUpdate<
+  TQueryResult extends PgQueryResultHKT,
+>(
+  database: WebhookDatabase<TQueryResult>,
+  githubInstallationId: bigint,
+): Promise<GithubInstallation> {
+  const installation = await findInstallationForUpdate(
+    database,
+    githubInstallationId,
+  );
   if (installation !== undefined) {
     return installation;
   }
@@ -521,6 +725,166 @@ async function upsertInstallationRepository<
   return requireRow(repository, 'Repository upsert returned no row');
 }
 
+function repositoryAccessState(repository: Repository): RepositoryAccessState {
+  return repository.accessRevokedAt === null ? 'ACTIVE' : 'REVOKED';
+}
+
+async function insertRepositoryAccess<TQueryResult extends PgQueryResultHKT>(
+  database: WebhookDatabase<TQueryResult>,
+  githubInstallationId: bigint,
+  input: GithubRepositoryReferenceInput,
+  requestedAccess: RepositoryAccessState,
+  githubUpdatedAt: Date,
+  now: Date,
+): Promise<Repository | undefined> {
+  const [repository] = await database
+    .insert(repositories)
+    .values({
+      githubInstallationId,
+      githubRepositoryId: input.githubRepositoryId,
+      owner: input.owner,
+      name: input.name,
+      fullName: input.fullName,
+      defaultBranch: null,
+      isPrivate: input.isPrivate,
+      isArchived: false,
+      accessRevokedAt: requestedAccess === 'REVOKED' ? githubUpdatedAt : null,
+      accessUpdatedAt: githubUpdatedAt,
+      updatedAt: now,
+    })
+    .onConflictDoNothing({
+      target: repositories.githubRepositoryId,
+    })
+    .returning();
+
+  return repository;
+}
+
+async function updateRepositoryAccess<TQueryResult extends PgQueryResultHKT>(
+  database: WebhookDatabase<TQueryResult>,
+  current: Repository,
+  githubInstallationId: bigint,
+  input: GithubRepositoryReferenceInput,
+  requestedAccess: RepositoryAccessState,
+  githubUpdatedAt: Date,
+  now: Date,
+): Promise<Repository> {
+  const [repository] = await database
+    .update(repositories)
+    .set({
+      githubInstallationId,
+      owner: input.owner,
+      name: input.name,
+      fullName: input.fullName,
+      isPrivate: input.isPrivate,
+      accessRevokedAt: requestedAccess === 'REVOKED' ? githubUpdatedAt : null,
+      accessUpdatedAt: githubUpdatedAt,
+      updatedAt: now,
+    })
+    .where(eq(repositories.id, current.id))
+    .returning();
+
+  return requireRow(repository, 'Repository access update returned no row');
+}
+
+async function persistRepositoryAccessTransition<
+  TQueryResult extends PgQueryResultHKT,
+>(
+  database: WebhookDatabase<TQueryResult>,
+  githubInstallationId: bigint,
+  input: GithubRepositoryReferenceInput,
+  requestedAccess: RepositoryAccessState,
+  githubUpdatedAt: Date,
+  now: Date,
+): Promise<RepositoryAccessMutationOutcome> {
+  let current = await findRepositoryByGithubIdForUpdate(
+    database,
+    input.githubRepositoryId,
+  );
+
+  if (current === undefined) {
+    const inserted = await insertRepositoryAccess(
+      database,
+      githubInstallationId,
+      input,
+      requestedAccess,
+      githubUpdatedAt,
+      now,
+    );
+    if (inserted !== undefined) {
+      return { kind: 'created', requestedAccess, repository: inserted };
+    }
+
+    current = requireRow(
+      await findRepositoryByGithubIdForUpdate(
+        database,
+        input.githubRepositoryId,
+      ),
+      'Conflicting repository access row could not be loaded',
+    );
+  }
+
+  const currentAccessUpdatedAt = current.accessUpdatedAt?.getTime();
+  const incomingAccessUpdatedAt = githubUpdatedAt.getTime();
+
+  if (
+    currentAccessUpdatedAt !== undefined &&
+    incomingAccessUpdatedAt < currentAccessUpdatedAt
+  ) {
+    return {
+      kind: 'ignored_stale',
+      requestedAccess,
+      reason: 'ACCESS_UPDATED_AT_OLDER',
+      repository: current,
+    };
+  }
+
+  if (
+    currentAccessUpdatedAt !== undefined &&
+    incomingAccessUpdatedAt === currentAccessUpdatedAt
+  ) {
+    if (
+      current.githubInstallationId === githubInstallationId &&
+      repositoryAccessState(current) === requestedAccess
+    ) {
+      return { kind: 'idempotent', requestedAccess, repository: current };
+    }
+
+    return {
+      kind: 'ignored_stale',
+      requestedAccess,
+      reason: 'ACCESS_UPDATED_AT_TIE_CONFLICT',
+      repository: current,
+    };
+  }
+
+  if (
+    requestedAccess === 'REVOKED' &&
+    current.githubInstallationId !== githubInstallationId
+  ) {
+    return {
+      kind: 'ignored_stale',
+      requestedAccess,
+      reason: 'ACCESS_INSTALLATION_CONFLICT',
+      repository: current,
+    };
+  }
+
+  return {
+    kind: 'updated',
+    requestedAccess,
+    repository: await updateRepositoryAccess(
+      database,
+      current,
+      githubInstallationId,
+      input,
+      requestedAccess,
+      githubUpdatedAt,
+      now,
+    ),
+  };
+}
+
 async function findRepositoryByGithubId<TQueryResult extends PgQueryResultHKT>(
   database: WebhookDatabase<TQueryResult>,
   githubRepositoryId: bigint,
@@ -530,6 +894,22 @@ async function findRepositoryByGithubId<TQueryResult extends PgQueryResultHKT>(
     .from(repositories)
     .where(eq(repositories.githubRepositoryId, githubRepositoryId))
     .limit(1);
+
+  return repository;
+}
+
+async function findRepositoryByGithubIdForUpdate<
+  TQueryResult extends PgQueryResultHKT,
+>(
+  database: WebhookDatabase<TQueryResult>,
+  githubRepositoryId: bigint,
+): Promise<Repository | undefined> {
+  const [repository] = await database
+    .select()
+    .from(repositories)
+    .where(eq(repositories.githubRepositoryId, githubRepositoryId))
+    .limit(1)
+    .for('update');
 
   return repository;
 }
@@ -554,7 +934,100 @@ async function requireRepositoryByGithubId<
   );
 }
 
-async function upsertPullRequestForRepository<
+function datesEqual(left: Date | null, right: Date | null): boolean {
+  if (left === null || right === null) {
+    return left === right;
+  }
+
+  return left.getTime() === right.getTime();
+}
+
+function isSamePullRequestSnapshot(
+  current: PullRequest,
+  repositoryId: string,
+  input: GithubPullRequestInput,
+): boolean {
+  return (
+    current.repositoryId === repositoryId &&
+    current.githubPullRequestId === input.githubPullRequestId &&
+    current.number === input.number &&
+    current.title === input.title &&
+    current.body === input.body &&
+    current.state === input.state &&
+    current.isDraft === input.isDraft &&
+    current.authorGithubUserId === input.authorGithubUserId &&
+    current.baseSha === input.baseSha &&
+    current.headSha === input.headSha &&
+    current.htmlUrl === input.htmlUrl &&
+    datesEqual(current.openedAt, input.openedAt) &&
+    datesEqual(current.closedAt, input.closedAt) &&
+    datesEqual(current.mergedAt, input.mergedAt) &&
+    datesEqual(current.githubUpdatedAt, input.githubUpdatedAt)
+  );
+}
+
+type PullRequestTransitionDecision =
+  | { kind: 'updated' | 'idempotent' | 'idempotent_advance_watermark' }
+  | { kind: 'ignored_stale'; reason: StalePullRequestReason };
+
+function decidePullRequestTransition(
+  current: PullRequest,
+  repositoryId: string,
+  input: GithubPullRequestInput,
+): PullRequestTransitionDecision {
+  if (current.githubPullRequestId !== input.githubPullRequestId) {
+    throw new WebhookPersistenceError(
+      'PERSISTENCE_CONFLICT',
+      'Pull request identity conflicts with an existing repository/number pair',
+    );
+  }
+
+  const currentGithubUpdatedAt = current.githubUpdatedAt?.getTime();
+  const incomingGithubUpdatedAt = input.githubUpdatedAt.getTime();
+
+  if (input.previousHeadSha !== null && current.headSha === input.headSha) {
+    if (
+      currentGithubUpdatedAt === undefined ||
+      incomingGithubUpdatedAt > currentGithubUpdatedAt
+    ) {
+      return { kind: 'idempotent_advance_watermark' };
+    }
+
+    return { kind: 'idempotent' };
+  }
+
+  if (
+    currentGithubUpdatedAt !== undefined &&
+    incomingGithubUpdatedAt < currentGithubUpdatedAt
+  ) {
+    return { kind: 'ignored_stale', reason: 'GITHUB_UPDATED_AT_OLDER' };
+  }
+
+  if (
+    currentGithubUpdatedAt !== undefined &&
+    incomingGithubUpdatedAt === currentGithubUpdatedAt
+  ) {
+    if (isSamePullRequestSnapshot(current, repositoryId, input)) {
+      return { kind: 'idempotent' };
+    }
+
+    return {
+      kind: 'ignored_stale',
+      reason: 'GITHUB_UPDATED_AT_TIE_CONFLICT',
+    };
+  }
+
+  if (
+    input.previousHeadSha !== null &&
+    current.headSha !== input.previousHeadSha
+  ) {
+    return { kind: 'ignored_stale', reason: 'HEAD_TRANSITION_CONFLICT' };
+  }
+
+  return { kind: 'updated' };
+}
+
+async function insertPullRequestForRepository<
   TQueryResult extends PgQueryResultHKT,
 >(
   database: WebhookDatabase<TQueryResult>,
@@ -580,30 +1053,12 @@ async function upsertPullRequestForRepository<
         openedAt: input.openedAt,
         closedAt: input.closedAt,
         mergedAt: input.mergedAt,
+        githubUpdatedAt: input.githubUpdatedAt,
         updatedAt: now,
-      })
-      .onConflictDoUpdate({
-        target: pullRequests.githubPullRequestId,
-        set: {
-          repositoryId,
-          number: input.number,
-          title: input.title,
-          body: input.body,
-          state: input.state,
-          isDraft: input.isDraft,
-          authorGithubUserId: input.authorGithubUserId,
-          baseSha: input.baseSha,
-          headSha: input.headSha,
-          htmlUrl: input.htmlUrl,
-          openedAt: input.openedAt,
-          closedAt: input.closedAt,
-          mergedAt: input.mergedAt,
-          updatedAt: now,
-        },
       })
       .returning();
 
-    return requireRow(pullRequest, 'Pull request upsert returned no row');
+    return requireRow(pullRequest, 'Pull request insert returned no row');
   } catch (error: unknown) {
     if (hasDatabaseCode(error, '23505')) {
       throw new WebhookPersistenceError(
@@ -617,17 +1072,59 @@ async function upsertPullRequestForRepository<
   }
 }
 
-async function upsertPullRequest<TQueryResult extends PgQueryResultHKT>(
+async function updatePullRequest<TQueryResult extends PgQueryResultHKT>(
   database: WebhookDatabase<TQueryResult>,
+  current: PullRequest,
+  repositoryId: string,
   input: GithubPullRequestInput,
   now: Date,
 ): Promise<PullRequest> {
-  const repository = await requireRepositoryByGithubId(
-    database,
-    input.githubRepositoryId,
-  );
+  const [pullRequest] = await database
+    .update(pullRequests)
+    .set({
+      repositoryId,
+      number: input.number,
+      title: input.title,
+      body: input.body,
+      state: input.state,
+      isDraft: input.isDraft,
+      authorGithubUserId: input.authorGithubUserId,
+      baseSha: input.baseSha,
+      headSha: input.headSha,
+      htmlUrl: input.htmlUrl,
+      openedAt: input.openedAt,
+      closedAt: input.closedAt,
+      mergedAt: input.mergedAt,
+      githubUpdatedAt: input.githubUpdatedAt,
+      updatedAt: now,
+    })
+    .where(eq(pullRequests.id, current.id))
+    .returning();
 
-  return upsertPullRequestForRepository(database, repository.id, input, now);
+  return requireRow(pullRequest, 'Pull request update returned no row');
+}
+
+async function advancePullRequestGithubUpdatedAt<
+  TQueryResult extends PgQueryResultHKT,
+>(
+  database: WebhookDatabase<TQueryResult>,
+  current: PullRequest,
+  githubUpdatedAt: Date,
+  now: Date,
+): Promise<PullRequest> {
+  const [pullRequest] = await database
+    .update(pullRequests)
+    .set({
+      githubUpdatedAt,
+      updatedAt: now,
+    })
+    .where(eq(pullRequests.id, current.id))
+    .returning();
+
+  return requireRow(
+    pullRequest,
+    'Pull request ordering watermark update returned no row',
+  );
 }
 
 async function findPullRequestForUpdate<TQueryResult extends PgQueryResultHKT>(
@@ -648,6 +1145,69 @@ async function findPullRequestForUpdate<TQueryResult extends PgQueryResultHKT>(
     .for('update');
 
   return pullRequest;
+}
+
+async function persistPullRequestTransition<
+  TQueryResult extends PgQueryResultHKT,
+>(
+  database: WebhookDatabase<TQueryResult>,
+  repository: Repository,
+  input: GithubPullRequestInput,
+  now: Date,
+): Promise<UpsertPullRequestOutcome> {
+  const current = await findPullRequestForUpdate(
+    database,
+    repository.id,
+    input.number,
+  );
+
+  if (current === undefined) {
+    return {
+      kind: 'created',
+      pullRequest: await insertPullRequestForRepository(
+        database,
+        repository.id,
+        input,
+        now,
+      ),
+    };
+  }
+
+  const decision = decidePullRequestTransition(current, repository.id, input);
+  if (decision.kind === 'ignored_stale') {
+    return {
+      kind: 'ignored_stale',
+      reason: decision.reason,
+      pullRequest: current,
+    };
+  }
+
+  if (decision.kind === 'idempotent') {
+    return { kind: 'idempotent', pullRequest: current };
+  }
+
+  if (decision.kind === 'idempotent_advance_watermark') {
+    return {
+      kind: 'idempotent',
+      pullRequest: await advancePullRequestGithubUpdatedAt(
+        database,
+        current,
+        input.githubUpdatedAt,
+        now,
+      ),
+    };
+  }
+
+  return {
+    kind: 'updated',
+    pullRequest: await updatePullRequest(
+      database,
+      current,
+      repository.id,
+      input,
+      now,
+    ),
+  };
 }
 
 function assertCurrentPullRequest(
@@ -960,9 +1520,13 @@ class DrizzleGithubWebhookPersistence<
 
   async upsertGithubInstallation(
     value: GithubInstallationInput,
-  ): Promise<GithubInstallation> {
+  ): Promise<UpsertGithubInstallationOutcome> {
     const input = parseInput(githubInstallationInputSchema, value);
-    return upsertGithubInstallation(this.database, input, this.clock.now());
+    const now = this.clock.now();
+
+    return this.database.transaction(async (transaction) =>
+      persistGithubInstallationTransition(transaction, input, now),
+    );
   }
 
   async upsertInstallationRepository(
@@ -972,9 +1536,26 @@ class DrizzleGithubWebhookPersistence<
     return upsertInstallationRepository(this.database, input, this.clock.now());
   }
 
-  async upsertPullRequest(value: GithubPullRequestInput): Promise<PullRequest> {
+  async upsertPullRequest(
+    value: GithubPullRequestInput,
+  ): Promise<UpsertPullRequestOutcome> {
     const input = parseInput(githubPullRequestInputSchema, value);
-    return upsertPullRequest(this.database, input, this.clock.now());
+    const now = this.clock.now();
+
+    return this.database.transaction(async (transaction) => {
+      const repository = await findRepositoryByGithubIdForUpdate(
+        transaction,
+        input.githubRepositoryId,
+      );
+      if (repository === undefined) {
+        throw new WebhookPersistenceError(
+          'REPOSITORY_NOT_FOUND',
+          'The repository must be persisted before its pull requests',
+        );
+      }
+
+      return persistPullRequestTransition(transaction, repository, input, now);
+    });
   }
 
   async reconcileGenerateQuizJob(
@@ -1023,18 +1604,79 @@ class DrizzleGithubWebhookPersistence<
         );
       }
 
-      const installation = await upsertGithubInstallation(
+      const installationOutcome = await persistGithubInstallationTransition(
         transaction,
         input.installation,
         now,
       );
+      if (installationOutcome.kind === 'ignored_stale') {
+        const delivery = await transitionWebhookDelivery(
+          transaction,
+          { githubDeliveryId: input.githubDeliveryId, to: 'IGNORED' },
+          now,
+        );
+
+        return {
+          kind: 'ignored_stale',
+          reason: installationOutcome.reason,
+          installation: installationOutcome.installation,
+          repositoryOutcomes: [],
+          delivery,
+        };
+      }
+
+      const repositoryOutcomes: RepositoryAccessMutationOutcome[] = [];
+      for (const repository of input.repositories) {
+        repositoryOutcomes.push(
+          await persistRepositoryAccessTransition(
+            transaction,
+            installationOutcome.installation.githubInstallationId,
+            repository,
+            'ACTIVE',
+            input.installation.githubUpdatedAt,
+            now,
+          ),
+        );
+      }
+
+      const firstIgnoredRepository = repositoryOutcomes.find(
+        (outcome) => outcome.kind === 'ignored_stale',
+      );
+      if (
+        repositoryOutcomes.length > 0 &&
+        repositoryOutcomes.every(
+          (outcome) => outcome.kind === 'ignored_stale',
+        ) &&
+        firstIgnoredRepository?.kind === 'ignored_stale'
+      ) {
+        const delivery = await transitionWebhookDelivery(
+          transaction,
+          { githubDeliveryId: input.githubDeliveryId, to: 'IGNORED' },
+          now,
+        );
+
+        return {
+          kind: 'ignored_stale',
+          reason: firstIgnoredRepository.reason,
+          installation: installationOutcome.installation,
+          repositoryOutcomes,
+          delivery,
+        };
+      }
+
       const delivery = await transitionWebhookDelivery(
         transaction,
         { githubDeliveryId: input.githubDeliveryId, to: 'PROCESSED' },
         now,
       );
 
-      return { installation, delivery };
+      return {
+        kind: 'processed',
+        installationDisposition: installationOutcome.kind,
+        installation: installationOutcome.installation,
+        repositoryOutcomes,
+        delivery,
+      };
     });
   }
 
@@ -1060,16 +1702,77 @@ class DrizzleGithubWebhookPersistence<
         );
       }
 
-      const installation = await upsertGithubInstallation(
+      const installationOutcome = await persistGithubInstallationTransition(
         transaction,
         input.installation,
         now,
       );
-      const persistedRepositories: Repository[] = [];
-      for (const repository of input.repositories) {
-        persistedRepositories.push(
-          await upsertInstallationRepository(transaction, repository, now),
+      if (installationOutcome.kind === 'ignored_stale') {
+        const delivery = await transitionWebhookDelivery(
+          transaction,
+          { githubDeliveryId: input.githubDeliveryId, to: 'IGNORED' },
+          now,
         );
+
+        return {
+          kind: 'ignored_stale',
+          reason: installationOutcome.reason,
+          installation: installationOutcome.installation,
+          repositoryOutcomes: [],
+          delivery,
+        };
+      }
+
+      const repositoryOutcomes: RepositoryAccessMutationOutcome[] = [];
+      for (const repository of input.addedRepositories) {
+        repositoryOutcomes.push(
+          await persistRepositoryAccessTransition(
+            transaction,
+            installationOutcome.installation.githubInstallationId,
+            repository,
+            'ACTIVE',
+            input.installation.githubUpdatedAt,
+            now,
+          ),
+        );
+      }
+
+      for (const repository of input.removedRepositories) {
+        repositoryOutcomes.push(
+          await persistRepositoryAccessTransition(
+            transaction,
+            installationOutcome.installation.githubInstallationId,
+            repository,
+            'REVOKED',
+            input.installation.githubUpdatedAt,
+            now,
+          ),
+        );
+      }
+
+      const firstIgnoredRepository = repositoryOutcomes.find(
+        (outcome) => outcome.kind === 'ignored_stale',
+      );
+      if (
+        repositoryOutcomes.length > 0 &&
+        repositoryOutcomes.every(
+          (outcome) => outcome.kind === 'ignored_stale',
+        ) &&
+        firstIgnoredRepository?.kind === 'ignored_stale'
+      ) {
+        const delivery = await transitionWebhookDelivery(
+          transaction,
+          { githubDeliveryId: input.githubDeliveryId, to: 'IGNORED' },
+          now,
+        );
+
+        return {
+          kind: 'ignored_stale',
+          reason: firstIgnoredRepository.reason,
+          installation: installationOutcome.installation,
+          repositoryOutcomes,
+          delivery,
+        };
       }
 
       const delivery = await transitionWebhookDelivery(
@@ -1079,8 +1782,10 @@ class DrizzleGithubWebhookPersistence<
       );
 
       return {
-        installation,
-        repositories: persistedRepositories,
+        kind: 'processed',
+        installationDisposition: installationOutcome.kind,
+        installation: installationOutcome.installation,
+        repositoryOutcomes,
         delivery,
       };
     });
@@ -1105,22 +1810,51 @@ class DrizzleGithubWebhookPersistence<
         );
       }
 
-      const installation = await upsertGithubInstallation(
+      const installation = await requireInstallationForUpdate(
         transaction,
-        input.installation,
-        now,
+        input.githubInstallationId,
       );
-      const repository = await upsertInstallationRepository(
+      let repository = await findRepositoryByGithubIdForUpdate(
+        transaction,
+        input.repository.githubRepositoryId,
+      );
+
+      repository ??= await upsertInstallationRepository(
         transaction,
         input.repository,
         now,
       );
-      const pullRequest = await upsertPullRequestForRepository(
+
+      const pullRequestOutcome = await persistPullRequestTransition(
         transaction,
-        repository.id,
+        repository,
         input.pullRequest,
         now,
       );
+
+      if (pullRequestOutcome.kind === 'ignored_stale') {
+        const delivery = await transitionWebhookDelivery(
+          transaction,
+          { githubDeliveryId: input.githubDeliveryId, to: 'IGNORED' },
+          now,
+        );
+
+        return {
+          kind: 'ignored_stale',
+          reason: pullRequestOutcome.reason,
+          installation,
+          repository,
+          pullRequest: pullRequestOutcome.pullRequest,
+          delivery,
+        };
+      }
+
+      repository = await upsertInstallationRepository(
+        transaction,
+        input.repository,
+        now,
+      );
+      const pullRequest = pullRequestOutcome.pullRequest;
       const job = await reconcileGenerateQuizJob(
         transaction,
         pullRequest,
@@ -1139,9 +1873,11 @@ class DrizzleGithubWebhookPersistence<
       );
 
       return {
+        kind: 'processed',
         installation,
         repository,
         pullRequest,
+        pullRequestDisposition: pullRequestOutcome.kind,
         job,
         delivery,
       };

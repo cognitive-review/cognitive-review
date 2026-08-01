@@ -52,7 +52,7 @@ export interface GithubInstallationInput {
   accountType: string;
   status: GithubInstallationLifecycleStatus;
   installedAt: Date;
-  statusChangedAt: Date;
+  githubUpdatedAt: Date;
 }
 
 export interface GithubRepositoryInput {
@@ -64,6 +64,14 @@ export interface GithubRepositoryInput {
   defaultBranch: string | null;
   isPrivate: boolean;
   isArchived: boolean;
+}
+
+export interface GithubRepositoryReferenceInput {
+  githubRepositoryId: bigint;
+  owner: string;
+  name: string;
+  fullName: string;
+  isPrivate: boolean;
 }
 
 export interface GithubPullRequestInput {
@@ -81,37 +89,104 @@ export interface GithubPullRequestInput {
   openedAt: Date;
   closedAt: Date | null;
   mergedAt: Date | null;
+  githubUpdatedAt: Date;
+  previousHeadSha: string | null;
 }
 
 export interface PersistInstallationWebhookInput {
   githubDeliveryId: string;
   installation: GithubInstallationInput;
+  repositories: readonly GithubRepositoryReferenceInput[];
 }
+
+export type InstallationRepositoriesAction = 'added' | 'removed';
 
 export interface PersistInstallationRepositoriesWebhookInput {
   githubDeliveryId: string;
+  action: InstallationRepositoriesAction;
   installation: GithubInstallationInput;
-  repositories: readonly GithubRepositoryInput[];
+  addedRepositories: readonly GithubRepositoryReferenceInput[];
+  removedRepositories: readonly GithubRepositoryReferenceInput[];
 }
 
 export interface PersistPullRequestWebhookInput {
   githubDeliveryId: string;
+  githubInstallationId: bigint;
   action: RelevantPullRequestAction;
-  installation: GithubInstallationInput;
   repository: GithubRepositoryInput;
   pullRequest: GithubPullRequestInput;
 }
 
-export interface PersistInstallationWebhookOutcome {
-  installation: GithubInstallation;
-  delivery: WebhookDelivery;
-}
+export type GithubInstallationWriteDisposition =
+  'created' | 'updated' | 'idempotent';
 
-export interface PersistInstallationRepositoriesWebhookOutcome {
-  installation: GithubInstallation;
-  repositories: readonly Repository[];
-  delivery: WebhookDelivery;
-}
+export type GithubInstallationIgnoredReason =
+  | 'GITHUB_UPDATED_AT_OLDER'
+  | 'GITHUB_UPDATED_AT_TIE_CONFLICT'
+  | 'DELETED_INSTALLATION_TERMINAL';
+
+export type UpsertGithubInstallationOutcome =
+  | {
+      kind: GithubInstallationWriteDisposition;
+      installation: GithubInstallation;
+    }
+  | {
+      kind: 'ignored_stale';
+      reason: GithubInstallationIgnoredReason;
+      installation: GithubInstallation;
+    };
+
+export type RepositoryAccessState = 'ACTIVE' | 'REVOKED';
+
+export type RepositoryAccessIgnoredReason =
+  | 'ACCESS_UPDATED_AT_OLDER'
+  | 'ACCESS_UPDATED_AT_TIE_CONFLICT'
+  | 'ACCESS_INSTALLATION_CONFLICT';
+
+export type RepositoryAccessMutationOutcome =
+  | {
+      kind: 'created' | 'updated' | 'idempotent';
+      requestedAccess: RepositoryAccessState;
+      repository: Repository;
+    }
+  | {
+      kind: 'ignored_stale';
+      requestedAccess: RepositoryAccessState;
+      reason: RepositoryAccessIgnoredReason;
+      repository: Repository;
+    };
+
+export type PersistInstallationWebhookOutcome =
+  | {
+      kind: 'processed';
+      installationDisposition: GithubInstallationWriteDisposition;
+      installation: GithubInstallation;
+      repositoryOutcomes: readonly RepositoryAccessMutationOutcome[];
+      delivery: WebhookDelivery;
+    }
+  | {
+      kind: 'ignored_stale';
+      reason: GithubInstallationIgnoredReason | RepositoryAccessIgnoredReason;
+      installation: GithubInstallation;
+      repositoryOutcomes: readonly RepositoryAccessMutationOutcome[];
+      delivery: WebhookDelivery;
+    };
+
+export type PersistInstallationRepositoriesWebhookOutcome =
+  | {
+      kind: 'processed';
+      installationDisposition: GithubInstallationWriteDisposition;
+      installation: GithubInstallation;
+      repositoryOutcomes: readonly RepositoryAccessMutationOutcome[];
+      delivery: WebhookDelivery;
+    }
+  | {
+      kind: 'ignored_stale';
+      reason: GithubInstallationIgnoredReason | RepositoryAccessIgnoredReason;
+      installation: GithubInstallation;
+      repositoryOutcomes: readonly RepositoryAccessMutationOutcome[];
+      delivery: WebhookDelivery;
+    };
 
 export type GenerateQuizJobDisposition =
   'created' | 'already_exists' | 'reactivated';
@@ -138,13 +213,42 @@ export interface ReconcileGenerateQuizJobInput {
   action: RelevantPullRequestAction;
 }
 
-export interface PersistPullRequestWebhookOutcome {
-  installation: GithubInstallation;
-  repository: Repository;
-  pullRequest: PullRequest;
-  job: GenerateQuizJobReconciliation;
-  delivery: WebhookDelivery;
-}
+export type PullRequestWriteDisposition = 'created' | 'updated' | 'idempotent';
+
+export type StalePullRequestReason =
+  | 'GITHUB_UPDATED_AT_OLDER'
+  | 'GITHUB_UPDATED_AT_TIE_CONFLICT'
+  | 'HEAD_TRANSITION_CONFLICT';
+
+export type UpsertPullRequestOutcome =
+  | {
+      kind: PullRequestWriteDisposition;
+      pullRequest: PullRequest;
+    }
+  | {
+      kind: 'ignored_stale';
+      reason: StalePullRequestReason;
+      pullRequest: PullRequest;
+    };
+
+export type PersistPullRequestWebhookOutcome =
+  | {
+      kind: 'processed';
+      installation: GithubInstallation;
+      repository: Repository;
+      pullRequest: PullRequest;
+      pullRequestDisposition: PullRequestWriteDisposition;
+      job: GenerateQuizJobReconciliation;
+      delivery: WebhookDelivery;
+    }
+  | {
+      kind: 'ignored_stale';
+      reason: StalePullRequestReason;
+      installation: GithubInstallation;
+      repository: Repository;
+      pullRequest: PullRequest;
+      delivery: WebhookDelivery;
+    };
 
 export interface PersistenceClock {
   now(): Date;
@@ -161,13 +265,15 @@ export interface GithubWebhookPersistence {
 
   upsertGithubInstallation(
     input: GithubInstallationInput,
-  ): Promise<GithubInstallation>;
+  ): Promise<UpsertGithubInstallationOutcome>;
 
   upsertInstallationRepository(
     input: GithubRepositoryInput,
   ): Promise<Repository>;
 
-  upsertPullRequest(input: GithubPullRequestInput): Promise<PullRequest>;
+  upsertPullRequest(
+    input: GithubPullRequestInput,
+  ): Promise<UpsertPullRequestOutcome>;
 
   reconcileGenerateQuizJob(
     input: ReconcileGenerateQuizJobInput,

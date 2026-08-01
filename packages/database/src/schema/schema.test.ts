@@ -122,4 +122,21 @@ describe('MVP database schema', () => {
       ]),
     );
   });
+
+  it('stores GitHub PR ordering and repository access revocation state', () => {
+    expect(
+      getTableConfig(githubInstallations).columns.map((column) => column.name),
+    ).toContain('github_updated_at');
+    expect(
+      getTableConfig(pullRequests).columns.map((column) => column.name),
+    ).toContain('github_updated_at');
+    expect(
+      getTableConfig(repositories).columns.map((column) => column.name),
+    ).toEqual(
+      expect.arrayContaining(['access_revoked_at', 'access_updated_at']),
+    );
+    expect(
+      getTableConfig(repositories).indexes.map((index) => index.config.name),
+    ).toContain('repositories_installation_access_idx');
+  });
 });
