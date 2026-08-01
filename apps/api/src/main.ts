@@ -14,8 +14,8 @@ const logger = new JsonLogger({
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     abortOnError: false,
+    bodyParser: false,
     logger,
-    rawBody: true,
   });
   configureApiApplication(app, logger);
 

@@ -1,5 +1,6 @@
 import type { Server } from 'node:http';
 
+import { Body, Controller, HttpCode, Post } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import {
   ExpressAdapter,
@@ -19,6 +20,7 @@ import {
 import { GithubWebhookService } from '../src/github-webhooks/github-webhook.service';
 import { JsonLogger } from '../src/logging/json-logger';
 import {
+  API_JSON_BODY_LIMIT_BYTES,
   configureApiApplication,
   GITHUB_WEBHOOK_JSON_BODY_LIMIT_BYTES,
 } from '../src/app.setup';
@@ -37,6 +39,18 @@ const configuration = {
   privateKey: 'synthetic-private-key',
   webhookSecret: WEBHOOK_SECRET,
 };
+
+const TEST_API_JSON_BODY_LIMIT_BYTES = 1_024;
+const TEST_GITHUB_WEBHOOK_BODY_LIMIT_BYTES = 4_096;
+
+@Controller('body-probe')
+class BodyProbeController {
+  @Post()
+  @HttpCode(200)
+  reflect(@Body() body: unknown): unknown {
+    return body;
+  }
+}
 
 function isHttpServer(value: unknown): value is Server {
   return (
@@ -105,7 +119,7 @@ describe('POST /webhooks/github', () => {
 
   beforeAll(async () => {
     const module = await Test.createTestingModule({
-      controllers: [GithubWebhookController],
+      controllers: [BodyProbeController, GithubWebhookController],
       providers: [
         GithubWebhookExceptionFilter,
         GithubWebhookService,
@@ -120,9 +134,12 @@ describe('POST /webhooks/github', () => {
 
     app = module.createNestApplication<NestExpressApplication>(
       new ExpressAdapter(),
-      { logger, rawBody: true },
+      { bodyParser: false, logger },
     );
-    configureApiApplication(app, logger);
+    configureApiApplication(app, logger, {
+      apiJsonBodyLimitBytes: TEST_API_JSON_BODY_LIMIT_BYTES,
+      githubWebhookBodyLimitBytes: TEST_GITHUB_WEBHOOK_BODY_LIMIT_BYTES,
+    });
     await app.init();
     const httpServer: unknown = app.getHttpServer();
     if (!isHttpServer(httpServer)) {
@@ -182,6 +199,29 @@ describe('POST /webhooks/github', () => {
     });
   });
 
+  it('verifies a malformed JSON body signature before attempting JSON parsing', async () => {
+    const contentMarker = 'malformed-body-content-must-not-leak';
+    const rawBody = Buffer.from(`{"content":"${contentMarker}"`);
+    const invalidSignature = `sha256=${'0'.repeat(64)}`;
+    const response = await request(server)
+      .post('/webhooks/github')
+      .set({
+        ...headersFor('pull_request', rawBody),
+        'x-hub-signature-256': invalidSignature,
+      })
+      .send(rawBody.toString('utf8'));
+
+    expect(response.status).toBe(401);
+    expect(response.body).toEqual({
+      statusCode: 401,
+      code: 'GITHUB_WEBHOOK_AUTHENTICATION_FAILED',
+      message: 'GitHub webhook authentication failed',
+    });
+    expect(response.text).not.toContain(contentMarker);
+    expect(logLines.join('\n')).not.toContain(contentMarker);
+    expect(persistence.recordWebhookDelivery).not.toHaveBeenCalled();
+  });
+
   it('returns safe 400 responses for malformed headers and payloads', async () => {
     const validBody = encodeJson(pullRequestPayload());
     const missingHeaderResponse = await request(server)
@@ -233,7 +273,58 @@ describe('POST /webhooks/github', () => {
     expect(logs).not.toContain(WEBHOOK_SECRET);
   });
 
-  it("configures the JSON parser to GitHub's documented 25 MB cap", () => {
+  it('returns a safe 413 when the finite webhook raw-body cap is exceeded', async () => {
+    const contentMarker = 'oversized-webhook-content-must-not-leak';
+    const rawBody = Buffer.from(
+      JSON.stringify({
+        contentMarker,
+        padding: 'x'.repeat(TEST_GITHUB_WEBHOOK_BODY_LIMIT_BYTES),
+      }),
+    );
+    const signature = signatureFor(rawBody);
+    const response = await request(server)
+      .post('/webhooks/github')
+      .set({
+        ...headersFor('pull_request', rawBody),
+        'x-hub-signature-256': signature,
+      })
+      .send(rawBody.toString('utf8'));
+
+    expect(response.status).toBe(413);
+    expect(response.body).toEqual({
+      statusCode: 413,
+      code: 'REQUEST_BODY_TOO_LARGE',
+      message: 'Request body exceeds the configured limit',
+    });
+    const logs = logLines.join('\n');
+    expect(response.text).not.toContain(contentMarker);
+    expect(response.text).not.toContain(signature);
+    expect(logs).not.toContain(contentMarker);
+    expect(logs).not.toContain(signature);
+    expect(logs).not.toContain(WEBHOOK_SECRET);
+    expect(persistence.recordWebhookDelivery).not.toHaveBeenCalled();
+  });
+
+  it('keeps ordinary API JSON parsing on its separate small limit', async () => {
+    const parsed = await request(server)
+      .post('/api/body-probe')
+      .send({ message: 'ordinary API JSON' });
+    expect(parsed.status).toBe(200);
+    expect(parsed.body).toEqual({ message: 'ordinary API JSON' });
+
+    const oversized = await request(server)
+      .post('/api/body-probe')
+      .send({ padding: 'x'.repeat(TEST_API_JSON_BODY_LIMIT_BYTES) });
+    expect(oversized.status).toBe(413);
+    expect(oversized.body).toEqual({
+      statusCode: 413,
+      code: 'REQUEST_BODY_TOO_LARGE',
+      message: 'Request body exceeds the configured limit',
+    });
+  });
+
+  it("configures GitHub's documented 25 MB cap without raising the API cap", () => {
     expect(GITHUB_WEBHOOK_JSON_BODY_LIMIT_BYTES).toBe(25 * 1024 * 1024);
+    expect(API_JSON_BODY_LIMIT_BYTES).toBe(100 * 1024);
   });
 });

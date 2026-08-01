@@ -1,4 +1,5 @@
 import {
+  InvalidWebhookDeliveryTransitionError,
   WebhookPersistenceError,
   type PersistInstallationRepositoriesWebhookInput,
   type PersistInstallationWebhookInput,
@@ -343,13 +344,38 @@ describe('GithubWebhookService', () => {
     },
   );
 
-  it.each([
-    { status: 'PROCESSING', reason: 'processing' },
-    { status: 'PROCESSED', reason: 'terminal' },
-    { status: 'IGNORED', reason: 'terminal' },
-  ] as const)(
-    'acknowledges an already $status concurrent or terminal delivery',
-    async ({ status, reason }) => {
+  it('acknowledges a freshly PROCESSING concurrent delivery', async () => {
+    const persistence = createPersistence();
+    persistence.recordWebhookDelivery.mockResolvedValue({
+      kind: 'already_seen',
+      status: 'PROCESSING',
+    });
+    persistence.transitionWebhookDelivery.mockRejectedValue(
+      new InvalidWebhookDeliveryTransitionError(
+        DELIVERY_ID,
+        'PROCESSING',
+        'PROCESSING',
+      ),
+    );
+    const service = new GithubWebhookService(
+      parser,
+      persistence,
+      configuration,
+    );
+
+    await expect(
+      request(service, 'pull_request', pullRequestPayload()),
+    ).resolves.toMatchObject({ outcome: 'duplicate', reason: 'processing' });
+    expect(persistence.transitionWebhookDelivery).toHaveBeenCalledWith({
+      githubDeliveryId: DELIVERY_ID,
+      to: 'PROCESSING',
+    });
+    expect(persistence.persistPullRequestWebhook).not.toHaveBeenCalled();
+  });
+
+  it.each(['PROCESSED', 'IGNORED'] as const)(
+    'acknowledges an already terminal $status delivery without claiming it',
+    async (status) => {
       const persistence = createPersistence();
       persistence.recordWebhookDelivery.mockResolvedValue({
         kind: 'already_seen',
@@ -363,11 +389,33 @@ describe('GithubWebhookService', () => {
 
       await expect(
         request(service, 'pull_request', pullRequestPayload()),
-      ).resolves.toMatchObject({ outcome: 'duplicate', reason });
+      ).resolves.toMatchObject({ outcome: 'duplicate', reason: 'terminal' });
       expect(persistence.transitionWebhookDelivery).not.toHaveBeenCalled();
       expect(persistence.persistPullRequestWebhook).not.toHaveBeenCalled();
     },
   );
+
+  it('processes an expired PROCESSING delivery after persistence reclaims it', async () => {
+    const persistence = createPersistence();
+    persistence.recordWebhookDelivery.mockResolvedValue({
+      kind: 'already_seen',
+      status: 'PROCESSING',
+    });
+    const service = new GithubWebhookService(
+      parser,
+      persistence,
+      configuration,
+    );
+
+    await expect(
+      request(service, 'pull_request', pullRequestPayload()),
+    ).resolves.toMatchObject({ outcome: 'processed' });
+    expect(persistence.transitionWebhookDelivery).toHaveBeenCalledWith({
+      githubDeliveryId: DELIVERY_ID,
+      to: 'PROCESSING',
+    });
+    expect(persistence.persistPullRequestWebhook).toHaveBeenCalledTimes(1);
+  });
 
   it('reclaims and processes a FAILED delivery retry', async () => {
     const persistence = createPersistence();

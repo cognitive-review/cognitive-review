@@ -18,6 +18,7 @@ import {
 import { createGithubWebhookPersistence } from './webhook-persistence.js';
 import {
   InvalidWebhookDeliveryTransitionError,
+  WebhookPersistenceError,
   type GithubInstallationInput,
   type GithubPullRequestInput,
   type GithubRepositoryInput,
@@ -169,6 +170,7 @@ beforeAll(async () => {
     clock: {
       now: () => new Date(currentTime),
     },
+    processingLeaseDurationMs: 60_000,
   });
 });
 
@@ -274,6 +276,78 @@ describe('webhook delivery persistence', () => {
       attemptCount: 1,
       processedAt: currentTime,
     });
+  });
+
+  it('keeps a fresh PROCESSING claim leased to its current worker', async () => {
+    const githubDeliveryId = 'delivery-fresh-lease-1';
+    await beginDelivery(githubDeliveryId);
+    currentTime = new Date('2026-08-01T10:00:59.999Z');
+
+    await expect(
+      persistence.transitionWebhookDelivery({
+        githubDeliveryId,
+        to: 'PROCESSING',
+      }),
+    ).rejects.toMatchObject({
+      code: 'INVALID_WEBHOOK_DELIVERY_TRANSITION',
+      currentStatus: 'PROCESSING',
+    });
+
+    const [delivery] = await database
+      .select()
+      .from(webhookDeliveries)
+      .where(eq(webhookDeliveries.githubDeliveryId, githubDeliveryId));
+    expect(delivery).toMatchObject({
+      status: 'PROCESSING',
+      attemptCount: 1,
+      updatedAt: new Date('2026-08-01T10:00:00.000Z'),
+    });
+  });
+
+  it('atomically lets only one competing worker reclaim an expired PROCESSING claim', async () => {
+    const githubDeliveryId = 'delivery-expired-lease-1';
+    await beginDelivery(githubDeliveryId);
+    currentTime = new Date('2026-08-01T10:01:00.000Z');
+
+    const results = await Promise.allSettled([
+      persistence.transitionWebhookDelivery({
+        githubDeliveryId,
+        to: 'PROCESSING',
+      }),
+      persistence.transitionWebhookDelivery({
+        githubDeliveryId,
+        to: 'PROCESSING',
+      }),
+    ]);
+
+    expect(
+      results.filter((result) => result.status === 'fulfilled'),
+    ).toHaveLength(1);
+    const rejected = results.find((result) => result.status === 'rejected');
+    expect(rejected).toMatchObject({
+      reason: {
+        code: 'INVALID_WEBHOOK_DELIVERY_TRANSITION',
+        currentStatus: 'PROCESSING',
+      },
+    });
+
+    const [delivery] = await database
+      .select()
+      .from(webhookDeliveries)
+      .where(eq(webhookDeliveries.githubDeliveryId, githubDeliveryId));
+    expect(delivery).toMatchObject({
+      status: 'PROCESSING',
+      attemptCount: 2,
+      updatedAt: currentTime,
+    });
+  });
+
+  it('rejects an invalid processing lease duration at the validated factory boundary', () => {
+    expect(() =>
+      createGithubWebhookPersistence(database, {
+        processingLeaseDurationMs: 0,
+      }),
+    ).toThrowError(WebhookPersistenceError);
   });
 });
 

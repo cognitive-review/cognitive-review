@@ -359,7 +359,7 @@ export class GithubWebhookService {
 
     if (recorded.kind === 'already_seen') {
       const reason = duplicateReason(recorded.status);
-      if (reason !== null) {
+      if (reason === 'terminal') {
         return { kind: 'duplicate', reason };
       }
     }

@@ -5,7 +5,6 @@ import {
   HttpCode,
   HttpStatus,
   Post,
-  type RawBodyRequest,
   Req,
   UseFilters,
 } from '@nestjs/common';
@@ -17,6 +16,7 @@ import {
 } from './github-webhook.service';
 
 interface GithubWebhookHttpRequest {
+  readonly body: unknown;
   readonly headers: IncomingHttpHeaders;
 }
 
@@ -28,8 +28,9 @@ export class GithubWebhookController {
   @Post()
   @HttpCode(HttpStatus.ACCEPTED)
   async ingest(
-    @Req() request: RawBodyRequest<GithubWebhookHttpRequest>,
+    @Req() request: GithubWebhookHttpRequest,
   ): Promise<GithubWebhookAcknowledgement> {
-    return this.githubWebhookService.ingest(request.rawBody, request.headers);
+    const rawBody = Buffer.isBuffer(request.body) ? request.body : undefined;
+    return this.githubWebhookService.ingest(rawBody, request.headers);
   }
 }

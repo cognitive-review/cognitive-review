@@ -1,4 +1,4 @@
-import { and, eq, inArray, ne, sql } from 'drizzle-orm';
+import { and, eq, inArray, lte, ne, or, sql } from 'drizzle-orm';
 import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
 import { z } from 'zod';
 
@@ -69,6 +69,9 @@ const shaSchema = z
   );
 const githubDeliveryIdSchema = z.string().trim().min(1).max(64);
 const shortMetadataSchema = z.string().trim().min(1).max(255);
+const processingLeaseDurationMsSchema = z.number().int().positive();
+
+export const DEFAULT_WEBHOOK_PROCESSING_LEASE_DURATION_MS = 5 * 60 * 1_000;
 
 const recordWebhookDeliveryInputSchema: z.ZodType<RecordWebhookDeliveryInput> =
   z
@@ -389,6 +392,7 @@ async function transitionWebhookDelivery<TQueryResult extends PgQueryResultHKT>(
   database: WebhookDatabase<TQueryResult>,
   input: WebhookDeliveryTransitionInput,
   now: Date,
+  processingLeaseDurationMs = DEFAULT_WEBHOOK_PROCESSING_LEASE_DURATION_MS,
 ): Promise<WebhookDelivery> {
   let transitioned: WebhookDelivery | undefined;
 
@@ -405,7 +409,16 @@ async function transitionWebhookDelivery<TQueryResult extends PgQueryResultHKT>(
       .where(
         and(
           eq(webhookDeliveries.githubDeliveryId, input.githubDeliveryId),
-          inArray(webhookDeliveries.status, ['RECEIVED', 'FAILED']),
+          or(
+            inArray(webhookDeliveries.status, ['RECEIVED', 'FAILED']),
+            and(
+              eq(webhookDeliveries.status, 'PROCESSING'),
+              lte(
+                webhookDeliveries.updatedAt,
+                new Date(now.getTime() - processingLeaseDurationMs),
+              ),
+            ),
+          ),
         ),
       )
       .returning();
@@ -1495,6 +1508,7 @@ class DrizzleGithubWebhookPersistence<
   constructor(
     private readonly database: WebhookDatabase<TQueryResult>,
     private readonly clock: PersistenceClock,
+    private readonly processingLeaseDurationMs: number,
   ) {}
 
   async recordWebhookDelivery(
@@ -1531,7 +1545,12 @@ class DrizzleGithubWebhookPersistence<
     value: WebhookDeliveryTransitionInput,
   ): Promise<WebhookDelivery> {
     const input = parseInput(webhookDeliveryTransitionInputSchema, value);
-    return transitionWebhookDelivery(this.database, input, this.clock.now());
+    return transitionWebhookDelivery(
+      this.database,
+      input,
+      this.clock.now(),
+      this.processingLeaseDurationMs,
+    );
   }
 
   async upsertGithubInstallation(
@@ -1924,6 +1943,7 @@ class DrizzleGithubWebhookPersistence<
 
 export interface CreateGithubWebhookPersistenceOptions {
   clock?: PersistenceClock | undefined;
+  processingLeaseDurationMs?: number | undefined;
 }
 
 export function createGithubWebhookPersistence<
@@ -1932,8 +1952,15 @@ export function createGithubWebhookPersistence<
   database: WebhookDatabase<TQueryResult>,
   options: CreateGithubWebhookPersistenceOptions = {},
 ): GithubWebhookPersistence {
+  const processingLeaseDurationMs = parseInput(
+    processingLeaseDurationMsSchema,
+    options.processingLeaseDurationMs ??
+      DEFAULT_WEBHOOK_PROCESSING_LEASE_DURATION_MS,
+  );
+
   return new DrizzleGithubWebhookPersistence(
     database,
     options.clock ?? systemClock,
+    processingLeaseDurationMs,
   );
 }
