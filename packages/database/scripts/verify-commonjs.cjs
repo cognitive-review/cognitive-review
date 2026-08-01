@@ -21,6 +21,7 @@ test('CommonJS consumers can load the root and schema package exports', () => {
     resolve(distDirectory, 'schema/index.js'),
   );
   assert.equal(typeof database.createDatabase, 'function');
+  assert.equal(typeof database.createGithubWebhookPersistence, 'function');
   assert.equal(typeof database.parseDatabaseUrl, 'function');
   assert.equal(database.users, schema.users);
   assert.equal(database.backgroundJobs, schema.backgroundJobs);
