@@ -45,6 +45,7 @@ export interface ClaimNextGenerateQuizJobInput {
 export type ClaimNextGenerateQuizJobOutcome =
   | {
       readonly kind: 'claimed';
+      readonly mode: 'generate' | 'finalize_only';
       readonly job: BackgroundJob;
       readonly claim: GenerateQuizJobClaim;
       readonly context: GenerateQuizJobContext;
@@ -69,7 +70,7 @@ export interface RetryGenerateQuizJobInput {
 
 export type RetryGenerateQuizJobOutcome =
   | { readonly kind: 'retried'; readonly job: BackgroundJob }
-  | { readonly kind: 'failed'; readonly job: BackgroundJob }
+  | { readonly kind: 'finalize_required'; readonly job: BackgroundJob }
   | { readonly kind: 'superseded'; readonly job: BackgroundJob }
   | { readonly kind: 'claim_lost'; readonly job: BackgroundJob };
 
@@ -80,6 +81,15 @@ export interface FailGenerateQuizJobInput {
 
 export type FailGenerateQuizJobOutcome =
   | { readonly kind: 'failed'; readonly job: BackgroundJob }
+  | { readonly kind: 'superseded'; readonly job: BackgroundJob }
+  | { readonly kind: 'claim_lost'; readonly job: BackgroundJob };
+
+export interface SupersedeGenerateQuizJobInput {
+  readonly claim: GenerateQuizJobClaim;
+  readonly safeErrorCode: string;
+}
+
+export type SupersedeGenerateQuizJobOutcome =
   | { readonly kind: 'superseded'; readonly job: BackgroundJob }
   | { readonly kind: 'claim_lost'; readonly job: BackgroundJob };
 
@@ -99,6 +109,10 @@ export interface GenerateQuizJobPersistence {
   retry(input: RetryGenerateQuizJobInput): Promise<RetryGenerateQuizJobOutcome>;
 
   fail(input: FailGenerateQuizJobInput): Promise<FailGenerateQuizJobOutcome>;
+
+  supersede(
+    input: SupersedeGenerateQuizJobInput,
+  ): Promise<SupersedeGenerateQuizJobOutcome>;
 }
 
 export type GenerateQuizJobPersistenceErrorCode =

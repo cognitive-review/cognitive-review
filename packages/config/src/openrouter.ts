@@ -1,0 +1,1 @@
+export const OPENROUTER_MODEL_ID_MAX_LENGTH = 255;

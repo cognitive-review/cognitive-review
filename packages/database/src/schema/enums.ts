@@ -69,3 +69,8 @@ export const backgroundJobStatusEnum = pgEnum('background_job_status', [
   'FAILED',
   'SUPERSEDED',
 ]);
+
+export const githubCheckRunDeliveryStatusEnum = pgEnum(
+  'github_check_run_delivery_status',
+  ['PENDING', 'RUNNING', 'COMPLETED', 'FAILED', 'SUPERSEDED'],
+);

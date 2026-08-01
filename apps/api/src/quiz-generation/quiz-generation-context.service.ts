@@ -224,10 +224,14 @@ export class QuizGenerationContextService {
       {
         fetchFileContent: async ({
           path,
+          ref,
         }): Promise<RepositoryFileContentOutcome> =>
           toContentOutcome(
             await client.loadRepositoryFile({
-              target: fileTarget,
+              target:
+                ref === fileTarget.headSha
+                  ? fileTarget
+                  : Object.freeze({ ...fileTarget, headSha: ref }),
               path,
               maxBytes: sourceMaxBytes,
             }),

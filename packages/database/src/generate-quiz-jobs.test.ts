@@ -340,7 +340,7 @@ describe('generate-quiz job persistence', () => {
     ).toMatchObject({ kind: 'retried' });
   });
 
-  it('terminally fails the final attempt and cleans a crashed final lease', async () => {
+  it('keeps the final attempt durably claimable for failure finalization', async () => {
     await insertJob(17, { maxAttempts: 1 });
     const claimed = await claimNext('final-worker', 30);
     if (claimed.kind !== 'claimed') {
@@ -354,27 +354,22 @@ describe('generate-quiz job persistence', () => {
         safeErrorCode: 'FINAL_RETRY_FAILURE',
       }),
     ).toMatchObject({
-      kind: 'failed',
-      job: { status: 'FAILED', completedAt: NOW },
+      kind: 'finalize_required',
+      job: { status: 'RUNNING', completedAt: null },
     });
 
-    await pglite.exec('TRUNCATE TABLE background_jobs CASCADE');
-    await insertJob(17, { maxAttempts: 1 });
-    const crashed = await claimNext('crashed-worker', 30);
-    if (crashed.kind !== 'claimed') {
-      throw new Error('Expected the crashed synthetic claim');
-    }
     currentTime = new Date('2026-08-01T12:00:30.000Z');
-    expect(await claimNext('cleanup-worker')).toEqual({
-      kind: 'none_available',
+    const finalize = await claimNext('finalizer-worker', 30);
+    expect(finalize).toMatchObject({
+      kind: 'claimed',
+      mode: 'finalize_only',
+      job: { status: 'RUNNING', attemptCount: 1, claimGeneration: 2 },
     });
-    const [cleaned] = await database.select().from(backgroundJobs);
-    expect(cleaned).toMatchObject({
-      status: 'FAILED',
-      completedAt: currentTime,
-      lastErrorCode: 'MAX_ATTEMPTS_EXHAUSTED',
-      lockedBy: null,
-      leaseExpiresAt: null,
+    currentTime = new Date('2026-08-01T12:01:00.000Z');
+    expect(await claimNext('second-finalizer', 30)).toMatchObject({
+      kind: 'claimed',
+      mode: 'finalize_only',
+      job: { status: 'RUNNING', attemptCount: 1, claimGeneration: 3 },
     });
   });
 
@@ -572,6 +567,59 @@ describe('generate-quiz job persistence', () => {
     ).toMatchObject({
       kind: 'superseded',
       job: { status: 'SUPERSEDED' },
+    });
+  });
+
+  it('explicitly supersedes a fenced live claim with a validated safe code', async () => {
+    await insertJob();
+    const claimed = await claimNext('github-stale-worker');
+    if (claimed.kind !== 'claimed') {
+      throw new Error('Expected the explicit supersession claim');
+    }
+
+    await expect(
+      persistence.supersede({
+        claim: claimed.claim,
+        safeErrorCode: 'GITHUB_TARGET_STALE',
+      }),
+    ).resolves.toMatchObject({
+      kind: 'superseded',
+      job: {
+        status: 'SUPERSEDED',
+        completedAt: NOW,
+        lockedAt: null,
+        lockedBy: null,
+        leaseExpiresAt: null,
+        lastError: null,
+        lastErrorCode: 'GITHUB_TARGET_STALE',
+      },
+    });
+  });
+
+  it('rejects unsafe supersession codes and fences expired supersession claims', async () => {
+    await insertJob();
+    const claimed = await claimNext('github-closed-worker', 30);
+    if (claimed.kind !== 'claimed') {
+      throw new Error('Expected the fenced supersession claim');
+    }
+
+    await expect(
+      capturePersistenceError(
+        persistence.supersede({
+          claim: claimed.claim,
+          safeErrorCode: 'closed because provider said so',
+        }),
+      ),
+    ).resolves.toMatchObject({ code: 'INVALID_INPUT' });
+    currentTime = new Date('2026-08-01T12:00:30.000Z');
+    await expect(
+      persistence.supersede({
+        claim: claimed.claim,
+        safeErrorCode: 'GITHUB_PULL_REQUEST_CLOSED',
+      }),
+    ).resolves.toMatchObject({
+      kind: 'claim_lost',
+      job: { status: 'RUNNING', lockedBy: 'github-closed-worker' },
     });
   });
 

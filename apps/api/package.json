@@ -14,6 +14,7 @@
     "@cognitive-review/config": "workspace:*",
     "@cognitive-review/database": "workspace:*",
     "@cognitive-review/github": "workspace:*",
+    "@cognitive-review/quiz-engine": "workspace:*",
     "@cognitive-review/repository-analysis": "workspace:*",
     "@nestjs/common": "^11.1.6",
     "@nestjs/config": "^4.0.4",
@@ -21,7 +22,8 @@
     "@nestjs/platform-express": "^11.1.6",
     "express": "^5.2.1",
     "reflect-metadata": "^0.2.2",
-    "rxjs": "^7.8.2"
+    "rxjs": "^7.8.2",
+    "zod": "^4.4.3"
   },
   "devDependencies": {
     "@nestjs/cli": "^11.0.10",

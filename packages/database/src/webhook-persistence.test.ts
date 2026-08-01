@@ -1495,7 +1495,7 @@ describe('pull request webhook transaction', () => {
       .where(
         eq(quizzes.id, readyQuiz?.id ?? '00000000-0000-0000-0000-000000000000'),
       );
-    expect(persistedQuiz?.status).toBe('READY');
+    expect(persistedQuiz?.status).toBe('SUPERSEDED');
 
     currentTime = new Date('2026-08-01T10:04:00.000Z');
     const reopened = await persistPullRequestEvent(

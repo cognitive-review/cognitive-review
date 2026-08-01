@@ -5,6 +5,7 @@ import {
   answers,
   backgroundJobs,
   comprehensionEvidence,
+  githubCheckRunDeliveries,
   githubCheckRuns,
   githubComments,
   githubInstallations,
@@ -34,6 +35,7 @@ const tables = [
   githubComments,
   webhookDeliveries,
   backgroundJobs,
+  githubCheckRunDeliveries,
   sessions,
 ];
 
@@ -60,6 +62,7 @@ describe('MVP database schema', () => {
       'github_comments',
       'webhook_deliveries',
       'background_jobs',
+      'github_check_run_deliveries',
       'sessions',
     ]);
 
@@ -176,6 +179,25 @@ describe('MVP database schema', () => {
       'pull_request_number',
       'head_sha',
     ]);
+    expect(uniqueColumnSets(githubCheckRunDeliveries)).toEqual(
+      expect.arrayContaining([['idempotency_key'], ['job_id']]),
+    );
+    const deliveryConfig = getTableConfig(githubCheckRunDeliveries);
+    expect(
+      deliveryConfig.foreignKeys.map((foreignKey) => foreignKey.getName()),
+    ).toEqual(
+      expect.arrayContaining([
+        'github_check_run_deliveries_check_context_fk',
+        'github_check_run_deliveries_quiz_context_fk',
+      ]),
+    );
+    expect(deliveryConfig.checks.map((check) => check.name)).toEqual(
+      expect.arrayContaining([
+        'github_check_run_deliveries_running_lease',
+        'github_check_run_deliveries_last_error_code_safe',
+        'github_check_run_deliveries_payload_quiz',
+      ]),
+    );
   });
 
   it('stores one encrypted OpenRouter credential per installation', () => {

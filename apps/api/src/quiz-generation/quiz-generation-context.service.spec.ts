@@ -193,8 +193,20 @@ describe('QuizGenerationContextService', () => {
       },
       maxBytes: 600_000,
     });
-    expect(client.loadRepositoryFile).toHaveBeenCalledTimes(1);
-    expect(client.loadRepositoryFile).toHaveBeenCalledWith({
+    expect(client.loadRepositoryFile).toHaveBeenCalledTimes(2);
+    expect(client.loadRepositoryFile).toHaveBeenNthCalledWith(1, {
+      target: {
+        repositoryId: job.repository.githubRepositoryId,
+        owner: job.repository.owner,
+        repository: job.repository.name,
+        pullRequestId: job.pullRequest.githubPullRequestId,
+        pullRequestNumber: job.pullRequest.number,
+        headSha: BASE_SHA,
+      },
+      path: 'src/legacy.ts',
+      maxBytes: 1_200_000,
+    });
+    expect(client.loadRepositoryFile).toHaveBeenNthCalledWith(2, {
       target: {
         repositoryId: job.repository.githubRepositoryId,
         owner: job.repository.owner,

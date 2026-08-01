@@ -260,7 +260,7 @@ describe('assembleRepositoryAnalysisContext', () => {
     ).toEqual(['a.ts', 'm.ts']);
   });
 
-  it('represents removed, binary and expected unavailable content explicitly', async () => {
+  it('loads removed text from the immutable base and represents unavailable content explicitly', async () => {
     const fetchFileContent = vi.fn(
       async ({
         path,
@@ -298,9 +298,22 @@ describe('assembleRepositoryAnalysisContext', () => {
       { kind: 'binary', ref: HEAD_SHA, detectedBy: 'descriptor' },
       { kind: 'binary', ref: HEAD_SHA, detectedBy: 'content_fetch' },
       { kind: 'unavailable', ref: HEAD_SHA, reason: 'forbidden' },
-      { kind: 'removed', ref: BASE_SHA },
+      {
+        kind: 'text',
+        ref: BASE_SHA,
+        content: 'unused',
+        originalCharacters: 6,
+        includedCharacters: 6,
+        truncated: false,
+      },
     ]);
-    expect(fetchFileContent).toHaveBeenCalledTimes(2);
+    expect(fetchFileContent).toHaveBeenCalledTimes(3);
+    expect(fetchFileContent).toHaveBeenCalledWith({
+      owner: 'cognitive-review',
+      repository: 'example',
+      path: 'f-removed.ts',
+      ref: BASE_SHA,
+    });
   });
 
   it('fails the assembly on thrown or contract-invalid provider responses', async () => {
@@ -401,7 +414,7 @@ describe('assembleRepositoryAnalysisContext', () => {
     });
   });
 
-  it('fetches source only from the immutable head SHA', async () => {
+  it('fetches source only from the immutable head or base SHA', async () => {
     const fetchFileContent = vi.fn().mockResolvedValue({
       kind: 'text',
       content: 'source',
@@ -420,13 +433,24 @@ describe('assembleRepositoryAnalysisContext', () => {
       { fetchFileContent },
     );
 
-    expect(fetchFileContent).toHaveBeenCalledOnce();
-    expect(fetchFileContent).toHaveBeenCalledWith({
-      owner: 'cognitive-review',
-      repository: 'example',
-      path: 'renamed.ts',
-      ref: HEAD_SHA,
-    });
+    expect(fetchFileContent.mock.calls).toEqual([
+      [
+        {
+          owner: 'cognitive-review',
+          repository: 'example',
+          path: 'removed.ts',
+          ref: BASE_SHA,
+        },
+      ],
+      [
+        {
+          owner: 'cognitive-review',
+          repository: 'example',
+          path: 'renamed.ts',
+          ref: HEAD_SHA,
+        },
+      ],
+    ]);
   });
 
   it('rejects duplicate file paths and invalid limit options before fetching', async () => {

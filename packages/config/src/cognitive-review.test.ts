@@ -151,6 +151,19 @@ quiz: {}
     }
   });
 
+  it('rejects repository and default model IDs that cannot fit persistence', () => {
+    const oversizedModel = 'm'.repeat(256);
+    const repositoryResult = safeParseCognitiveReviewConfig(
+      configuration().replace('anthropic/claude-sonnet-4', oversizedModel),
+    );
+    const defaultResult = safeParseCognitiveReviewConfig(undefined, {
+      defaultModel: oversizedModel,
+    });
+
+    expect(repositoryResult.success).toBe(false);
+    expect(defaultResult.success).toBe(false);
+  });
+
   it('exports the Zod schema for already-decoded documents', () => {
     expect(
       cognitiveReviewConfigSchema.parse({

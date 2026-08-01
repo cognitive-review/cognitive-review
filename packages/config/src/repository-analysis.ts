@@ -12,6 +12,10 @@ export const DEFAULT_REPOSITORY_ANALYSIS_LIMITS = Object.freeze({
   maxTotalSourceCharacters: 300_000,
 });
 
+// Generation leases are derived from this bound. Raising it requires
+// revisiting the queue's maximum lease duration.
+export const MAX_REPOSITORY_ANALYSIS_FILES = 75;
+
 const positiveSafeInteger = z
   .number()
   .int()
@@ -22,9 +26,9 @@ export const repositoryAnalysisLimitsSchema = z.strictObject({
   maxDiffCharacters: positiveSafeInteger.default(
     DEFAULT_REPOSITORY_ANALYSIS_LIMITS.maxDiffCharacters,
   ),
-  maxFiles: positiveSafeInteger.default(
-    DEFAULT_REPOSITORY_ANALYSIS_LIMITS.maxFiles,
-  ),
+  maxFiles: positiveSafeInteger
+    .max(MAX_REPOSITORY_ANALYSIS_FILES)
+    .default(DEFAULT_REPOSITORY_ANALYSIS_LIMITS.maxFiles),
   maxTotalSourceCharacters: positiveSafeInteger.default(
     DEFAULT_REPOSITORY_ANALYSIS_LIMITS.maxTotalSourceCharacters,
   ),

@@ -31,6 +31,8 @@ import {
   type GenerateQuizJobValidationIssue,
   type RetryGenerateQuizJobInput,
   type RetryGenerateQuizJobOutcome,
+  type SupersedeGenerateQuizJobInput,
+  type SupersedeGenerateQuizJobOutcome,
 } from './generate-quiz-jobs.types.js';
 import type * as databaseSchema from './schema/index.js';
 import {
@@ -54,7 +56,6 @@ const MAX_RETRY_AFTER_SECONDS = 86_400;
 const MAX_SAFE_ERROR_CODE_LENGTH = 64;
 const MAX_CLEANUPS_PER_CLAIM = 100;
 const JOB_SUPERSEDED_ERROR_CODE = 'JOB_CONTEXT_SUPERSEDED';
-const MAX_ATTEMPTS_ERROR_CODE = 'MAX_ATTEMPTS_EXHAUSTED';
 
 const claimantIdSchema = z.string().trim().min(1).max(255);
 const leaseDurationSecondsSchema = z
@@ -97,6 +98,12 @@ const retryInputSchema: z.ZodType<RetryGenerateQuizJobInput> = z
   })
   .strict();
 const failInputSchema: z.ZodType<FailGenerateQuizJobInput> = z
+  .object({
+    claim: claimSchema,
+    safeErrorCode: safeErrorCodeSchema,
+  })
+  .strict();
+const supersedeInputSchema: z.ZodType<SupersedeGenerateQuizJobInput> = z
   .object({
     claim: claimSchema,
     safeErrorCode: safeErrorCodeSchema,
@@ -290,6 +297,7 @@ function claimMatches(
     job.lockedBy === claim.claimantId &&
     job.claimGeneration === claim.generation &&
     job.leaseExpiresAt !== null &&
+    job.leaseExpiresAt.getTime() === claim.leaseExpiresAt.getTime() &&
     job.leaseExpiresAt.getTime() > now.getTime()
   );
 }
@@ -299,6 +307,7 @@ async function supersedeClaim<TQueryResult extends PgQueryResultHKT>(
   job: BackgroundJob,
   claim: GenerateQuizJobClaim,
   now: Date,
+  safeErrorCode = JOB_SUPERSEDED_ERROR_CODE,
 ): Promise<BackgroundJob | undefined> {
   const [superseded] = await database
     .update(backgroundJobs)
@@ -309,7 +318,7 @@ async function supersedeClaim<TQueryResult extends PgQueryResultHKT>(
       leaseExpiresAt: null,
       completedAt: now,
       lastError: null,
-      lastErrorCode: JOB_SUPERSEDED_ERROR_CODE,
+      lastErrorCode: safeErrorCode,
       updatedAt: now,
     })
     .where(
@@ -318,6 +327,7 @@ async function supersedeClaim<TQueryResult extends PgQueryResultHKT>(
         eq(backgroundJobs.status, 'RUNNING'),
         eq(backgroundJobs.lockedBy, claim.claimantId),
         eq(backgroundJobs.claimGeneration, claim.generation),
+        eq(backgroundJobs.leaseExpiresAt, claim.leaseExpiresAt),
         gt(backgroundJobs.leaseExpiresAt, now),
       ),
     )
@@ -403,51 +413,6 @@ class DrizzleGenerateQuizJobPersistence<
       }
 
       for (
-        let cleanupCount = 0;
-        cleanupCount < MAX_CLEANUPS_PER_CLAIM;
-        cleanupCount += 1
-      ) {
-        const [exhausted] = await transaction
-          .select({ id: backgroundJobs.id })
-          .from(backgroundJobs)
-          .where(
-            and(
-              eq(backgroundJobs.type, 'GENERATE_QUIZ'),
-              inArray(backgroundJobs.status, ACTIVE_JOB_STATUSES),
-              isNull(backgroundJobs.completedAt),
-              eq(backgroundJobs.attemptCount, backgroundJobs.maxAttempts),
-              or(
-                inArray(backgroundJobs.status, READY_JOB_STATUSES),
-                and(
-                  eq(backgroundJobs.status, 'RUNNING'),
-                  lte(backgroundJobs.leaseExpiresAt, selectionTime),
-                ),
-              ),
-            ),
-          )
-          .orderBy(asc(backgroundJobs.createdAt), asc(backgroundJobs.id))
-          .limit(1)
-          .for('update', { of: backgroundJobs, skipLocked: true });
-        if (exhausted === undefined) {
-          break;
-        }
-
-        await transaction
-          .update(backgroundJobs)
-          .set({
-            status: 'FAILED',
-            lockedAt: null,
-            lockedBy: null,
-            leaseExpiresAt: null,
-            completedAt: selectionTime,
-            lastError: null,
-            lastErrorCode: MAX_ATTEMPTS_ERROR_CODE,
-            updatedAt: selectionTime,
-          })
-          .where(eq(backgroundJobs.id, exhausted.id));
-      }
-
-      for (
         let scanCount = 0;
         scanCount < MAX_CLEANUPS_PER_CLAIM;
         scanCount += 1
@@ -482,17 +447,26 @@ class DrizzleGenerateQuizJobPersistence<
             and(
               eq(backgroundJobs.type, 'GENERATE_QUIZ'),
               isNull(backgroundJobs.completedAt),
-              lt(backgroundJobs.attemptCount, backgroundJobs.maxAttempts),
               eq(githubInstallations.status, 'ACTIVE'),
               isNull(repositories.accessRevokedAt),
               eq(pullRequests.state, 'OPEN'),
               eq(pullRequests.headSha, backgroundJobs.headSha),
               or(
                 and(
-                  inArray(backgroundJobs.status, READY_JOB_STATUSES),
-                  lte(backgroundJobs.availableAt, selectionTime),
+                  lt(backgroundJobs.attemptCount, backgroundJobs.maxAttempts),
+                  or(
+                    and(
+                      inArray(backgroundJobs.status, READY_JOB_STATUSES),
+                      lte(backgroundJobs.availableAt, selectionTime),
+                    ),
+                    and(
+                      eq(backgroundJobs.status, 'RUNNING'),
+                      lte(backgroundJobs.leaseExpiresAt, selectionTime),
+                    ),
+                  ),
                 ),
                 and(
+                  eq(backgroundJobs.attemptCount, backgroundJobs.maxAttempts),
                   eq(backgroundJobs.status, 'RUNNING'),
                   lte(backgroundJobs.leaseExpiresAt, selectionTime),
                 ),
@@ -529,6 +503,10 @@ class DrizzleGenerateQuizJobPersistence<
         }
 
         const now = await clockNow(transaction, this.testClock);
+        const mode =
+          candidate.job.attemptCount >= candidate.job.maxAttempts
+            ? 'finalize_only'
+            : 'generate';
         const leaseExpiresAt = new Date(
           now.getTime() + input.leaseDurationSeconds * 1_000,
         );
@@ -536,7 +514,10 @@ class DrizzleGenerateQuizJobPersistence<
           .update(backgroundJobs)
           .set({
             status: 'RUNNING',
-            attemptCount: sql`${backgroundJobs.attemptCount} + 1`,
+            attemptCount:
+              mode === 'generate'
+                ? sql`${backgroundJobs.attemptCount} + 1`
+                : backgroundJobs.attemptCount,
             claimGeneration: sql`${backgroundJobs.claimGeneration} + 1`,
             lockedAt: now,
             lockedBy: input.claimantId,
@@ -554,7 +535,6 @@ class DrizzleGenerateQuizJobPersistence<
               eq(backgroundJobs.claimGeneration, candidate.job.claimGeneration),
               eq(backgroundJobs.attemptCount, candidate.job.attemptCount),
               isNull(backgroundJobs.completedAt),
-              lt(backgroundJobs.attemptCount, backgroundJobs.maxAttempts),
             ),
           )
           .returning();
@@ -567,6 +547,7 @@ class DrizzleGenerateQuizJobPersistence<
 
         return {
           kind: 'claimed',
+          mode,
           job: claimed,
           claim: {
             jobId: claimed.id,
@@ -705,6 +686,9 @@ class DrizzleGenerateQuizJobPersistence<
       }
 
       const exhausted = job.attemptCount >= job.maxAttempts;
+      if (exhausted) {
+        return { kind: 'finalize_required', job };
+      }
       const availableAt = new Date(
         now.getTime() + input.retryAfterSeconds * 1_000,
       );
@@ -716,7 +700,7 @@ class DrizzleGenerateQuizJobPersistence<
           lockedAt: null,
           lockedBy: null,
           leaseExpiresAt: null,
-          completedAt: exhausted ? now : null,
+          completedAt: null,
           lastError: null,
           lastErrorCode: input.safeErrorCode,
           updatedAt: now,
@@ -734,9 +718,7 @@ class DrizzleGenerateQuizJobPersistence<
       if (updated === undefined) {
         return { kind: 'claim_lost', job };
       }
-      return exhausted
-        ? { kind: 'failed', job: updated }
-        : { kind: 'retried', job: updated };
+      return { kind: 'retried', job: updated };
     });
   }
 
@@ -796,6 +778,37 @@ class DrizzleGenerateQuizJobPersistence<
       return failed === undefined
         ? { kind: 'claim_lost', job }
         : { kind: 'failed', job: failed };
+    });
+  }
+
+  async supersede(
+    value: SupersedeGenerateQuizJobInput,
+  ): Promise<SupersedeGenerateQuizJobOutcome> {
+    const input = parseInput(supersedeInputSchema, value);
+
+    return this.database.transaction(async (transaction) => {
+      const job = await findJobForUpdate(transaction, input.claim.jobId);
+      if (job === undefined) {
+        throw new GenerateQuizJobPersistenceError(
+          'JOB_NOT_FOUND',
+          'The generate-quiz job does not exist',
+        );
+      }
+      const now = await clockNow(transaction, this.testClock);
+      if (!claimMatches(job, input.claim, now)) {
+        return { kind: 'claim_lost', job };
+      }
+
+      const superseded = await supersedeClaim(
+        transaction,
+        job,
+        input.claim,
+        now,
+        input.safeErrorCode,
+      );
+      return superseded === undefined
+        ? { kind: 'claim_lost', job }
+        : { kind: 'superseded', job: superseded };
     });
   }
 }

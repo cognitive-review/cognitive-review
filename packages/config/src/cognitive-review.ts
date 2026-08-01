@@ -7,9 +7,17 @@ import {
   type ConfigurationIssue,
   type ConfigurationParseResult,
 } from './errors';
+import { OPENROUTER_MODEL_ID_MAX_LENGTH } from './openrouter';
 import { DEFAULT_OPENROUTER_MODEL } from './runtime';
 
-const modelSchema = z.string().trim().min(1, 'ai.model must not be empty');
+const modelSchema = z
+  .string()
+  .trim()
+  .min(1, 'ai.model must not be empty')
+  .max(
+    OPENROUTER_MODEL_ID_MAX_LENGTH,
+    `ai.model must contain at most ${String(OPENROUTER_MODEL_ID_MAX_LENGTH)} characters`,
+  );
 
 export const cognitiveReviewConfigSchema = z.strictObject({
   version: z.literal(1),

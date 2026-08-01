@@ -22,6 +22,7 @@ import {
   backgroundJobStatusEnum,
   backgroundJobTypeEnum,
   githubCheckConclusionEnum,
+  githubCheckRunDeliveryStatusEnum,
   githubCheckStatusEnum,
   githubInstallationStatusEnum,
   pullRequestStateEnum,
@@ -32,6 +33,7 @@ import {
 } from './enums.js';
 import type {
   BackgroundJobPayload,
+  GithubCheckRunDeliveryPayload,
   QuestionOption,
   SourceEvidence,
 } from './types.js';
@@ -494,6 +496,12 @@ export const githubCheckRuns = pgTable(
       table.pullRequestNumber,
       table.headSha,
     ),
+    unique('github_check_runs_id_context_unique').on(
+      table.id,
+      table.repositoryId,
+      table.pullRequestNumber,
+      table.headSha,
+    ),
     foreignKey({
       name: 'github_check_runs_pull_request_fk',
       columns: [table.repositoryId, table.pullRequestNumber],
@@ -767,6 +775,136 @@ export const backgroundJobs = pgTable(
   ],
 );
 
+export const githubCheckRunDeliveries = pgTable(
+  'github_check_run_deliveries',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    idempotencyKey: varchar('idempotency_key', { length: 512 }).notNull(),
+    jobId: uuid('job_id')
+      .notNull()
+      .references(() => backgroundJobs.id, { onDelete: 'restrict' }),
+    checkRunId: uuid('check_run_id').notNull(),
+    repositoryId: uuid('repository_id').notNull(),
+    pullRequestNumber: integer('pull_request_number').notNull(),
+    headSha: varchar('head_sha', { length: 64 }).notNull(),
+    quizId: uuid('quiz_id'),
+    payload: jsonb('payload').$type<GithubCheckRunDeliveryPayload>().notNull(),
+    status: githubCheckRunDeliveryStatusEnum('status')
+      .default('PENDING')
+      .notNull(),
+    attemptCount: integer('attempt_count').default(0).notNull(),
+    maxAttempts: integer('max_attempts').default(5).notNull(),
+    availableAt: timestampColumn('available_at').defaultNow().notNull(),
+    lockedAt: timestampColumn('locked_at'),
+    leaseOwner: varchar('lease_owner', { length: 255 }),
+    leaseExpiresAt: timestampColumn('lease_expires_at'),
+    claimGeneration: integer('claim_generation').default(0).notNull(),
+    lastErrorCode: varchar('last_error_code', { length: 64 }),
+    providerDeliveredAt: timestampColumn('provider_delivered_at'),
+    completedAt: timestampColumn('completed_at'),
+    createdAt: timestampColumn('created_at').defaultNow().notNull(),
+    updatedAt: timestampColumn('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    unique('github_check_run_deliveries_idempotency_unique').on(
+      table.idempotencyKey,
+    ),
+    unique('github_check_run_deliveries_job_unique').on(table.jobId),
+    foreignKey({
+      name: 'github_check_run_deliveries_check_context_fk',
+      columns: [
+        table.checkRunId,
+        table.repositoryId,
+        table.pullRequestNumber,
+        table.headSha,
+      ],
+      foreignColumns: [
+        githubCheckRuns.id,
+        githubCheckRuns.repositoryId,
+        githubCheckRuns.pullRequestNumber,
+        githubCheckRuns.headSha,
+      ],
+    }).onDelete('cascade'),
+    foreignKey({
+      name: 'github_check_run_deliveries_quiz_context_fk',
+      columns: [
+        table.quizId,
+        table.repositoryId,
+        table.pullRequestNumber,
+        table.headSha,
+      ],
+      foreignColumns: [
+        quizzes.id,
+        quizzes.repositoryId,
+        quizzes.pullRequestNumber,
+        quizzes.headSha,
+      ],
+    }).onDelete('restrict'),
+    index('github_check_run_deliveries_poll_idx').on(
+      table.status,
+      table.availableAt,
+      table.leaseExpiresAt,
+      table.createdAt,
+    ),
+    index('github_check_run_deliveries_check_idx').on(table.checkRunId),
+    check(
+      'github_check_run_deliveries_attempt_count_nonnegative',
+      sql`${table.attemptCount} >= 0`,
+    ),
+    check(
+      'github_check_run_deliveries_max_attempts_positive',
+      sql`${table.maxAttempts} > 0`,
+    ),
+    check(
+      'github_check_run_deliveries_attempts_within_limit',
+      sql`${table.attemptCount} <= ${table.maxAttempts}`,
+    ),
+    check(
+      'github_check_run_deliveries_claim_generation_nonnegative',
+      sql`${table.claimGeneration} >= 0`,
+    ),
+    check(
+      'github_check_run_deliveries_last_error_code_safe',
+      sql`${table.lastErrorCode} is null or ${table.lastErrorCode} ~ '^[A-Z][A-Z0-9_]{0,63}$'`,
+    ),
+    check(
+      'github_check_run_deliveries_lock_set',
+      sql`(${table.lockedAt} is null) = (${table.leaseOwner} is null)
+        and (${table.leaseOwner} is null) = (${table.leaseExpiresAt} is null)`,
+    ),
+    check(
+      'github_check_run_deliveries_running_lease',
+      sql`(${table.status} = 'RUNNING') = (${table.leaseExpiresAt} is not null)`,
+    ),
+    check(
+      'github_check_run_deliveries_completion_state',
+      sql`(
+        ${table.status} in ('PENDING', 'RUNNING')
+        and ${table.completedAt} is null
+      ) or (
+        ${table.status} in ('COMPLETED', 'SUPERSEDED')
+        and ${table.completedAt} is not null
+      ) or ${table.status} = 'FAILED'`,
+    ),
+    check(
+      'github_check_run_deliveries_provider_completion',
+      sql`(${table.status} = 'COMPLETED') = (${table.providerDeliveredAt} is not null)`,
+    ),
+    check(
+      'github_check_run_deliveries_payload_quiz',
+      sql`(
+        ${table.payload}->>'kind' = 'action_required'
+        and ${table.quizId} is not null
+        and ${table.payload}->>'quizId' = ${table.quizId}::text
+      ) or (
+        ${table.payload}->>'kind' = 'failure'
+        and ${table.quizId} is null
+        and ${table.payload}->>'failure' in ('configuration', 'quiz_generation')
+      )`,
+    ),
+  ],
+);
+
 export const sessions = pgTable(
   'sessions',
   {
@@ -832,5 +970,9 @@ export type WebhookDelivery = typeof webhookDeliveries.$inferSelect;
 export type NewWebhookDelivery = typeof webhookDeliveries.$inferInsert;
 export type BackgroundJob = typeof backgroundJobs.$inferSelect;
 export type NewBackgroundJob = typeof backgroundJobs.$inferInsert;
+export type GithubCheckRunDelivery =
+  typeof githubCheckRunDeliveries.$inferSelect;
+export type NewGithubCheckRunDelivery =
+  typeof githubCheckRunDeliveries.$inferInsert;
 export type Session = typeof sessions.$inferSelect;
 export type NewSession = typeof sessions.$inferInsert;

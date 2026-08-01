@@ -1557,10 +1557,25 @@ async function supersedeJobsForClosedPullRequest<
       and(
         eq(backgroundJobs.repositoryId, pullRequest.repositoryId),
         eq(backgroundJobs.pullRequestNumber, pullRequest.number),
-        inArray(backgroundJobs.status, ACTIVE_JOB_STATUSES),
+        inArray(backgroundJobs.status, HEAD_CHANGE_SUPERSEDED_JOB_STATUSES),
       ),
     )
     .returning();
+
+  await database
+    .update(quizzes)
+    .set({
+      status: 'SUPERSEDED',
+      supersededAt: now,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(quizzes.repositoryId, pullRequest.repositoryId),
+        eq(quizzes.pullRequestNumber, pullRequest.number),
+        inArray(quizzes.status, SUPERSEDED_QUIZ_STATUSES),
+      ),
+    );
 
   return {
     kind: 'pull_request_closed',

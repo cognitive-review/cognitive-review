@@ -31,6 +31,7 @@ describe('repository analysis limits', () => {
     [{ maxDiffCharacters: 0 }, 'maxDiffCharacters'],
     [{ maxFiles: 1.5 }, 'maxFiles'],
     [{ maxTotalSourceCharacters: -1 }, 'maxTotalSourceCharacters'],
+    [{ maxFiles: 76 }, 'maxFiles'],
     [{ maxFiles: Number.MAX_SAFE_INTEGER + 1 }, 'maxFiles'],
   ])('rejects unsafe limits', (input, path) => {
     const result = safeParseRepositoryAnalysisLimits(input);

@@ -18,3 +18,17 @@ export interface GenerateQuizJobPayload {
 }
 
 export type BackgroundJobPayload = GenerateQuizJobPayload;
+
+export type GithubCheckRunDeliveryPayload =
+  | {
+      kind: 'action_required';
+      quizId: string;
+      detailsUrl: string;
+      questionCount: number;
+      passingScore: number;
+    }
+  | {
+      kind: 'failure';
+      failure: 'configuration' | 'quiz_generation';
+      detailsUrl: string;
+    };

@@ -1,5 +1,8 @@
 {
   "extends": "../../tsconfig.base.json",
-  "compilerOptions": { "module": "ESNext", "noEmit": true },
+  "compilerOptions": {
+    "module": "CommonJS",
+    "noEmit": true
+  },
   "include": ["src"]
 }

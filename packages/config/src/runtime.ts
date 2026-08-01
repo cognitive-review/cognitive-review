@@ -7,8 +7,10 @@ import {
 } from './errors';
 import {
   DEFAULT_REPOSITORY_ANALYSIS_LIMITS,
+  MAX_REPOSITORY_ANALYSIS_FILES,
   type RepositoryAnalysisLimits,
 } from './repository-analysis';
+import { OPENROUTER_MODEL_ID_MAX_LENGTH } from './openrouter';
 
 export const DEFAULT_OPENROUTER_MODEL = 'anthropic/claude-sonnet-4';
 
@@ -145,13 +147,19 @@ const commonRuntimeEnvironmentShape = {
       typeof value === 'string' && value.trim().length === 0
         ? undefined
         : value,
-    z.string().trim().min(1).default(DEFAULT_OPENROUTER_MODEL),
+    z
+      .string()
+      .trim()
+      .min(1)
+      .max(OPENROUTER_MODEL_ID_MAX_LENGTH)
+      .default(DEFAULT_OPENROUTER_MODEL),
   ),
   MAX_DIFF_CHARACTERS: positiveIntegerEnvironmentVariable(
     DEFAULT_REPOSITORY_ANALYSIS_LIMITS.maxDiffCharacters,
   ),
   MAX_FILES: positiveIntegerEnvironmentVariable(
     DEFAULT_REPOSITORY_ANALYSIS_LIMITS.maxFiles,
+    MAX_REPOSITORY_ANALYSIS_FILES,
   ),
   MAX_TOTAL_SOURCE_CHARACTERS: positiveIntegerEnvironmentVariable(
     DEFAULT_REPOSITORY_ANALYSIS_LIMITS.maxTotalSourceCharacters,

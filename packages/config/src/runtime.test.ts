@@ -106,6 +106,22 @@ describe('runtime environment configuration', () => {
     });
   });
 
+  it('rejects a default model ID that cannot fit quiz persistence', () => {
+    const result = safeParseRuntimeEnvironment({
+      ...commonEnvironment(),
+      DEPLOYMENT_MODE: 'self_hosted',
+      OPENROUTER_API_KEY: 'sk-or-self-hosted',
+      DEFAULT_OPENROUTER_MODEL: 'm'.repeat(256),
+    });
+
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error.issues).toContainEqual(
+        expect.objectContaining({ path: 'DEFAULT_OPENROUTER_MODEL' }),
+      );
+    }
+  });
+
   it('requires an OpenRouter key only in self-hosted mode', () => {
     const result = safeParseRuntimeEnvironment({
       ...commonEnvironment(),
@@ -199,6 +215,7 @@ describe('runtime environment configuration', () => {
     ['PORT', '65536'],
     ['MAX_DIFF_CHARACTERS', '0'],
     ['MAX_FILES', '1.5'],
+    ['MAX_FILES', '76'],
   ])('rejects an invalid %s boundary value', (name, value) => {
     const result = safeParseRuntimeEnvironment({
       ...commonEnvironment(),

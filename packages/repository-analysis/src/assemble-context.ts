@@ -328,18 +328,20 @@ async function loadFile(
   pullRequest: ExactPullRequestMetadata,
   contentFetchPort: RepositoryContentFetchPort,
 ): Promise<LoadedFile> {
-  if (descriptor.changeType === 'removed') {
-    return { descriptor, source: { kind: 'removed' } };
-  }
   if (descriptor.isBinary) {
     return { descriptor, source: { kind: 'descriptor_binary' } };
   }
+
+  const ref =
+    descriptor.changeType === 'removed'
+      ? pullRequest.baseSha
+      : pullRequest.headSha;
 
   const request: RepositoryContentFetchRequest = Object.freeze({
     owner: pullRequest.owner,
     repository: pullRequest.repository,
     path: descriptor.path,
-    ref: pullRequest.headSha,
+    ref,
   });
 
   let outcome: unknown;
@@ -379,12 +381,14 @@ function makeFileSource(
   baseSha: string,
   includedContent: string | undefined,
 ): RepositoryAnalysisFileSource {
+  const ref = loaded.descriptor.changeType === 'removed' ? baseSha : headSha;
+
   switch (loaded.source.kind) {
     case 'text': {
       const content = includedContent ?? loaded.source.content;
       return Object.freeze({
         kind: 'text',
-        ref: headSha,
+        ref,
         content,
         originalCharacters: loaded.source.content.length,
         includedCharacters: content.length,
@@ -394,13 +398,13 @@ function makeFileSource(
     case 'binary':
       return Object.freeze({
         kind: 'binary',
-        ref: headSha,
+        ref,
         detectedBy: 'content_fetch',
       });
     case 'descriptor_binary':
       return Object.freeze({
         kind: 'binary',
-        ref: headSha,
+        ref,
         detectedBy: 'descriptor',
       });
     case 'removed':
@@ -408,7 +412,7 @@ function makeFileSource(
     case 'unavailable':
       return Object.freeze({
         kind: 'unavailable',
-        ref: headSha,
+        ref,
         reason: loaded.source.reason,
       });
   }
