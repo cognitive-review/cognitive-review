@@ -17,7 +17,8 @@
   },
   "scripts": {
     "build": "tsc --project tsconfig.build.json",
-    "test": "vitest run",
+    "test": "vitest run && pnpm run verify:commonjs",
+    "verify:commonjs": "pnpm run build && node --test ./scripts/verify-commonjs.cjs",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
@@ -26,6 +27,7 @@
     "vitest": "^3.2.7"
   },
   "dependencies": {
+    "@octokit/app": "^16.1.2",
     "zod": "^4.4.3"
   }
 }

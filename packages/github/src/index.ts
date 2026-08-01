@@ -4,6 +4,47 @@ export {
   type GitHubWebhookErrorKind,
   type GitHubWebhookValidationIssue,
 } from './errors';
+export { createGitHubAppClientFactory } from './octokit-app';
+export {
+  createCognitiveReviewGitHubClient,
+  renderCognitiveReviewPullRequestComment,
+} from './outbound-client';
+export {
+  COGNITIVE_REVIEW_CHECK_NAME,
+  COGNITIVE_REVIEW_COMMENT_MARKER,
+  type CognitiveReviewGitHubClient,
+  type CreateCognitiveReviewCheckRunInput,
+  type GitHubActionRequiredCheckRunInput,
+  type GitHubAppAdapter,
+  type GitHubAppAdapterFactory,
+  type GitHubAppClientFactoryDependencies,
+  type GitHubAppCredentials,
+  type GitHubCancelledCheckRunInput,
+  type GitHubCheckRunReference,
+  type GitHubFailureCheckRunInput,
+  type GitHubInstallationClientFactory,
+  type GitHubOutboundRoute,
+  type GitHubPassedReviewerSummary,
+  type GitHubPullRequestCommentReference,
+  type GitHubPullRequestCommentReviewer,
+  type GitHubPullRequestTarget,
+  type GitHubRequestAdapter,
+  type GitHubRequestResponse,
+  type GitHubReviewerApproval,
+  type GitHubReviewerResult,
+  type GitHubSuccessCheckRunInput,
+  type GitHubSupersededCheckRunInput,
+  type UpdateCognitiveReviewCheckRunInput,
+  type UpsertCognitiveReviewCommentInput,
+} from './outbound-types';
+export {
+  GitHubProviderError,
+  toGitHubProviderError,
+  type GitHubProviderErrorCode,
+  type GitHubProviderErrorKind,
+  type GitHubProviderOperation,
+  type GitHubProviderValidationIssue,
+} from './provider-errors';
 export {
   verifyGitHubWebhookSignature,
   type VerifyGitHubWebhookSignatureInput,
