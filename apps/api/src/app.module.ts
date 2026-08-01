@@ -3,9 +3,14 @@ import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { ApplicationConfigurationModule } from './configuration/application-configuration.module';
 import { DatabaseModule } from './database/database.module';
+import { GithubWebhooksModule } from './github-webhooks/github-webhooks.module';
 
 @Module({
-  imports: [ApplicationConfigurationModule, DatabaseModule],
+  imports: [
+    ApplicationConfigurationModule,
+    DatabaseModule,
+    GithubWebhooksModule,
+  ],
   controllers: [AppController],
   providers: [AppService],
 })

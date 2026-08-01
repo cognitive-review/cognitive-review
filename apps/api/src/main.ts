@@ -1,9 +1,10 @@
-import { NestFactory } from '@nestjs/core';
 import type { ConfigType } from '@nestjs/config';
+import { NestFactory } from '@nestjs/core';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module';
+import { configureApiApplication } from './app.setup';
 import applicationConfig from './configuration/namespaces/application.config';
 import { JsonLogger } from './logging/json-logger';
-import { createRequestLoggingMiddleware } from './logging/request-logging.middleware';
 
 const logger = new JsonLogger({
   service: 'cognitive-review-api',
@@ -11,13 +12,12 @@ const logger = new JsonLogger({
 });
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule, {
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     abortOnError: false,
     logger,
+    rawBody: true,
   });
-  app.use(createRequestLoggingMiddleware(logger));
-  app.setGlobalPrefix('api');
-  app.enableShutdownHooks();
+  configureApiApplication(app, logger);
 
   const configuration = app.get<ConfigType<typeof applicationConfig>>(
     applicationConfig.KEY,
