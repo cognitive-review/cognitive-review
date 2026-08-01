@@ -40,6 +40,7 @@ export interface GitHubAppAdapterFactory {
 
 export interface GitHubAppClientFactoryDependencies {
   readonly appAdapterFactory?: GitHubAppAdapterFactory;
+  readonly requestTimeoutMs?: number;
 }
 
 export interface GitHubPullRequestTarget {

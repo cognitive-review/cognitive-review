@@ -2,6 +2,7 @@ import { createPrivateKey } from 'node:crypto';
 
 import {
   githubAppCredentialsSchema,
+  githubRequestTimeoutOptionsSchema,
   installationIdSchema,
 } from './outbound-schemas';
 import { createCognitiveReviewGitHubClient } from './outbound-client';
@@ -22,8 +23,59 @@ import type {
 
 type UnknownRecord = Readonly<Record<string, unknown>>;
 
+const DEFAULT_GITHUB_REQUEST_TIMEOUT_MS = 20_000;
+
+class GitHubRequestTimeoutError extends Error {
+  override readonly name = 'GitHubRequestTimeoutError';
+
+  constructor() {
+    super('GitHub request exceeded the configured timeout');
+  }
+}
+
 function isRecord(value: unknown): value is UnknownRecord {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function withRequestTimeout(
+  requestAdapter: GitHubRequestAdapter,
+  timeoutMs: number,
+): GitHubRequestAdapter {
+  const timedRequestAdapter: GitHubRequestAdapter = {
+    async request(route, parameters) {
+      const abortController = new AbortController();
+      const timeoutError = new GitHubRequestTimeoutError();
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<never>((_resolve, reject) => {
+        timeoutHandle = setTimeout(() => {
+          abortController.abort(timeoutError);
+          reject(timeoutError);
+        }, timeoutMs);
+      });
+      const existingRequestOptions = isRecord(parameters['request'])
+        ? parameters['request']
+        : {};
+
+      try {
+        return await Promise.race([
+          requestAdapter.request(route, {
+            ...parameters,
+            request: {
+              ...existingRequestOptions,
+              signal: abortController.signal,
+            },
+          }),
+          timeout,
+        ]);
+      } finally {
+        if (timeoutHandle !== undefined) {
+          clearTimeout(timeoutHandle);
+        }
+      }
+    },
+  };
+
+  return Object.freeze(timedRequestAdapter);
 }
 
 const discardOctokitLog = (message: string, additionalInfo?: object): void => {
@@ -107,6 +159,17 @@ export function createGitHubAppClientFactory(
 
   assertValidGitHubAppPrivateKey(credentialsResult.data.privateKey);
 
+  const requestTimeoutResult = githubRequestTimeoutOptionsSchema.safeParse({
+    requestTimeoutMs:
+      dependencies.requestTimeoutMs ?? DEFAULT_GITHUB_REQUEST_TIMEOUT_MS,
+  });
+  if (!requestTimeoutResult.success) {
+    throw validationErrorFromZod(
+      'create_installation_client',
+      requestTimeoutResult.error,
+    );
+  }
+
   const validatedCredentials = Object.freeze({
     appId: credentialsResult.data.appId,
     privateKey: credentialsResult.data.privateKey,
@@ -153,7 +216,10 @@ export function createGitHubAppClientFactory(
           );
           return createCognitiveReviewGitHubClient({
             appId: validatedCredentials.appId,
-            requestAdapter,
+            requestAdapter: withRequestTimeout(
+              requestAdapter,
+              requestTimeoutResult.data.requestTimeoutMs,
+            ),
           });
         })();
         installationClients.set(validatedInstallationId, clientPromise);

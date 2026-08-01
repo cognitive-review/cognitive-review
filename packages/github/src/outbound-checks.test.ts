@@ -220,6 +220,46 @@ describe('Cognitive Review check runs', () => {
     });
   });
 
+  it('allows a loopback HTTP details URL for local development', async () => {
+    const detailsUrl = 'http://localhost:3000/';
+    const adapter = new RecordingAdapter([
+      checkRunListResponse(),
+      {
+        ...checkRunResponse(30_001, 'in_progress', null),
+        details_url: detailsUrl,
+      },
+    ]);
+    const client = clientFor(adapter);
+
+    await expect(
+      client.createCheckRun({ target: TARGET, detailsUrl }),
+    ).resolves.toMatchObject({ detailsUrl });
+    expect(adapter.requests[1]?.parameters).toMatchObject({
+      details_url: detailsUrl,
+    });
+  });
+
+  it('accepts a GitHub repository name beginning with a dot', async () => {
+    const dotRepositoryTarget = { ...TARGET, repository: '.github' };
+    const adapter = new RecordingAdapter([
+      checkRunListResponse(),
+      checkRunResponse(30_001, 'in_progress', null),
+    ]);
+    const client = clientFor(adapter);
+
+    await expect(
+      client.createCheckRun({
+        target: dotRepositoryTarget,
+        detailsUrl: DETAILS_URL,
+      }),
+    ).resolves.toMatchObject({ repository: '.github' });
+    expect(
+      adapter.requests.some(
+        (request) => request.parameters['repo'] === '.github',
+      ),
+    ).toBe(true);
+  });
+
   it('reconciles a lost create response on retry without a second POST', async () => {
     const requests: RecordedRequest[] = [];
     let existingCheckRun: Readonly<Record<string, unknown>> | null = null;

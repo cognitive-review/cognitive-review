@@ -9,6 +9,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import * as schema from './schema/index.js';
 import {
   backgroundJobs,
+  githubCheckRuns,
   githubInstallations,
   pullRequests,
   quizzes,
@@ -871,6 +872,39 @@ describe('installation repository access', () => {
 });
 
 describe('pull request webhook transaction', () => {
+  it('atomically persists a .github repository PR, job, and Check Run intent', async () => {
+    await persistence.upsertGithubInstallation(installation());
+    const githubDeliveryId = 'delivery-dot-github-opened';
+    const expectedAttemptCount = await beginDelivery(githubDeliveryId);
+
+    const outcome = await persistence.persistPullRequestWebhook({
+      githubDeliveryId,
+      expectedAttemptCount,
+      githubInstallationId: installation().githubInstallationId,
+      action: 'opened',
+      repository: repository({
+        name: '.github',
+        fullName: 'synthetic-org/.github',
+      }),
+      pullRequest: pullRequest(),
+    });
+
+    expect(outcome).toMatchObject({
+      kind: 'processed',
+      repository: { name: '.github', fullName: 'synthetic-org/.github' },
+      job: { kind: 'scheduled', disposition: 'created' },
+      checkRunIntent: { kind: 'reserved' },
+      delivery: { status: 'PROCESSED' },
+    });
+    expect(await database.select().from(pullRequests)).toHaveLength(1);
+    expect(await database.select().from(backgroundJobs)).toHaveLength(1);
+    const [intent] = await database.select().from(githubCheckRuns);
+    expect(intent).toMatchObject({
+      status: 'queued',
+      headSha: FIRST_HEAD_SHA,
+    });
+  });
+
   it('keeps same-head generation idempotent', async () => {
     const opened = await persistPullRequestEvent(
       'delivery-same-head-opened',
@@ -891,6 +925,8 @@ describe('pull request webhook transaction', () => {
       kind: 'scheduled',
       disposition: 'already_exists',
     });
+    expect(opened.checkRunIntent.kind).toBe('reserved');
+    expect(repeated.checkRunIntent.kind).toBe('already_reserved');
     if (opened.job.kind === 'scheduled' && repeated.job.kind === 'scheduled') {
       expect(repeated.job.job.id).toBe(opened.job.job.id);
       expect(repeated.job.supersededJobs).toHaveLength(0);
@@ -898,6 +934,13 @@ describe('pull request webhook transaction', () => {
 
     const jobs = await database.select().from(backgroundJobs);
     expect(jobs).toHaveLength(1);
+    const intents = await database.select().from(githubCheckRuns);
+    expect(intents).toHaveLength(1);
+    expect(intents[0]).toMatchObject({
+      headSha: FIRST_HEAD_SHA,
+      status: 'queued',
+      githubCheckRunId: null,
+    });
     expect(repeated.delivery.status).toBe('PROCESSED');
   });
 
@@ -934,6 +977,7 @@ describe('pull request webhook transaction', () => {
       const pullRequestsBefore = await database.select().from(pullRequests);
       const jobsBefore = await database.select().from(backgroundJobs);
       const quizzesBefore = await database.select().from(quizzes);
+      const intentsBefore = await database.select().from(githubCheckRuns);
       const githubDeliveryId = `delivery-${status.toLowerCase()}-sync`;
       const expectedAttemptCount = await beginDelivery(
         githubDeliveryId,
@@ -964,6 +1008,9 @@ describe('pull request webhook transaction', () => {
       );
       expect(await database.select().from(backgroundJobs)).toEqual(jobsBefore);
       expect(await database.select().from(quizzes)).toEqual(quizzesBefore);
+      expect(await database.select().from(githubCheckRuns)).toEqual(
+        intentsBefore,
+      );
     },
   );
 
@@ -1010,6 +1057,7 @@ describe('pull request webhook transaction', () => {
     const pullRequestsBefore = await database.select().from(pullRequests);
     const jobsBefore = await database.select().from(backgroundJobs);
     const quizzesBefore = await database.select().from(quizzes);
+    const intentsBefore = await database.select().from(githubCheckRuns);
     const secondInstallation = installation({
       githubInstallationId: 10_002n,
       githubAccountId: 20_002n,
@@ -1049,6 +1097,9 @@ describe('pull request webhook transaction', () => {
     );
     expect(await database.select().from(backgroundJobs)).toEqual(jobsBefore);
     expect(await database.select().from(quizzes)).toEqual(quizzesBefore);
+    expect(await database.select().from(githubCheckRuns)).toEqual(
+      intentsBefore,
+    );
     const [persistedRepository] = await database.select().from(repositories);
     expect(persistedRepository).toMatchObject({
       githubInstallationId: installation().githubInstallationId,
@@ -1095,6 +1146,7 @@ describe('pull request webhook transaction', () => {
       kind: 'scheduled',
       disposition: 'created',
     });
+    expect(synchronized.checkRunIntent.kind).toBe('reserved');
     if (synchronized.job.kind === 'scheduled') {
       expect(synchronized.job.supersededJobs).toHaveLength(1);
       expect(synchronized.job.supersededJobs[0]).toMatchObject({
@@ -1112,6 +1164,14 @@ describe('pull request webhook transaction', () => {
     expect(jobs.map((job) => [job.headSha, job.status])).toEqual([
       [FIRST_HEAD_SHA, 'SUPERSEDED'],
       [SECOND_HEAD_SHA, 'PENDING'],
+    ]);
+    const intents = await database
+      .select()
+      .from(githubCheckRuns)
+      .orderBy(asc(githubCheckRuns.createdAt));
+    expect(intents.map((intent) => intent.headSha)).toEqual([
+      FIRST_HEAD_SHA,
+      SECOND_HEAD_SHA,
     ]);
 
     const [persistedQuiz] = await database
@@ -1318,6 +1378,7 @@ describe('pull request webhook transaction', () => {
     expect(closed.job).toMatchObject({
       kind: 'pull_request_closed',
     });
+    expect(closed.checkRunIntent).toEqual({ kind: 'pull_request_closed' });
     if (closed.job.kind === 'pull_request_closed') {
       expect(closed.job.supersededJobs).toHaveLength(1);
       expect(closed.job.supersededJobs[0]).toMatchObject({
@@ -1328,6 +1389,7 @@ describe('pull request webhook transaction', () => {
     }
 
     expect(await database.select().from(backgroundJobs)).toHaveLength(1);
+    expect(await database.select().from(githubCheckRuns)).toHaveLength(1);
     const [persistedQuiz] = await database
       .select()
       .from(quizzes)
@@ -1405,5 +1467,36 @@ describe('pull request webhook transaction', () => {
     expect(await database.select().from(pullRequests)).toHaveLength(0);
     const [delivery] = await database.select().from(webhookDeliveries);
     expect(delivery?.status).toBe('PROCESSING');
+  });
+
+  it('atomically rolls back PR, job, and delivery completion when intent reservation fails', async () => {
+    await persistence.upsertGithubInstallation(installation());
+    const githubDeliveryId = 'delivery-unsafe-check-run-id';
+    const expectedAttemptCount = await beginDelivery(githubDeliveryId);
+    const unsafePullRequestId = BigInt(Number.MAX_SAFE_INTEGER) + 1n;
+
+    await expect(
+      persistence.persistPullRequestWebhook({
+        githubDeliveryId,
+        expectedAttemptCount,
+        githubInstallationId: installation().githubInstallationId,
+        action: 'opened',
+        repository: repository(),
+        pullRequest: pullRequest({
+          githubPullRequestId: unsafePullRequestId,
+        }),
+      }),
+    ).rejects.toMatchObject({ code: 'UNSAFE_GITHUB_ID' });
+
+    expect(await database.select().from(repositories)).toHaveLength(0);
+    expect(await database.select().from(pullRequests)).toHaveLength(0);
+    expect(await database.select().from(backgroundJobs)).toHaveLength(0);
+    expect(await database.select().from(githubCheckRuns)).toHaveLength(0);
+    const [delivery] = await database.select().from(webhookDeliveries);
+    expect(delivery).toMatchObject({
+      githubDeliveryId,
+      status: 'PROCESSING',
+      attemptCount: expectedAttemptCount,
+    });
   });
 });

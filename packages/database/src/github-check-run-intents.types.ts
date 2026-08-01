@@ -1,4 +1,7 @@
-import type { CognitiveReviewCheckRunIntent } from '@cognitive-review/github';
+import type {
+  CognitiveReviewCheckRunIntent,
+  GitHubPullRequestTarget,
+} from '@cognitive-review/github';
 
 import type { GithubCheckRun } from './schema/index.js';
 
@@ -45,6 +48,23 @@ export type ClaimGithubCheckRunIntentOutcome =
       readonly intent: GithubCheckRun;
     };
 
+export interface ClaimNextGithubCheckRunIntentInput {
+  readonly claimantId: string;
+  readonly leaseDurationSeconds: number;
+}
+
+export type ClaimNextGithubCheckRunIntentOutcome =
+  | {
+      readonly kind: 'claimed';
+      readonly intent: GithubCheckRun;
+      readonly claim: GithubCheckRunIntentClaim;
+      readonly installationId: number;
+      readonly target: GitHubPullRequestTarget;
+    }
+  | {
+      readonly kind: 'none_available';
+    };
+
 export interface FulfillGithubCheckRunIntentInput {
   readonly claim: GithubCheckRunIntentClaim;
   readonly githubCheckRunId: number;
@@ -65,6 +85,41 @@ export type FulfillGithubCheckRunIntentOutcome =
       readonly intent: GithubCheckRun;
     };
 
+export interface RetryGithubCheckRunIntentInput {
+  readonly claim: GithubCheckRunIntentClaim;
+  readonly retryAfterSeconds: number;
+  readonly safeErrorCode: string;
+}
+
+export type RetryGithubCheckRunIntentOutcome =
+  | {
+      readonly kind: 'retried';
+      readonly intent: GithubCheckRun;
+    }
+  | {
+      readonly kind: 'abandoned';
+      readonly intent: GithubCheckRun;
+    }
+  | {
+      readonly kind: 'claim_lost';
+      readonly intent: GithubCheckRun;
+    };
+
+export interface AbandonGithubCheckRunIntentInput {
+  readonly claim: GithubCheckRunIntentClaim;
+  readonly safeErrorCode: string;
+}
+
+export type AbandonGithubCheckRunIntentOutcome =
+  | {
+      readonly kind: 'abandoned';
+      readonly intent: GithubCheckRun;
+    }
+  | {
+      readonly kind: 'claim_lost';
+      readonly intent: GithubCheckRun;
+    };
+
 export interface GithubCheckRunIntentClock {
   now(): Date;
 }
@@ -78,9 +133,21 @@ export interface GithubCheckRunIntentPersistence {
     input: ClaimGithubCheckRunIntentInput,
   ): Promise<ClaimGithubCheckRunIntentOutcome>;
 
+  claimNext(
+    input: ClaimNextGithubCheckRunIntentInput,
+  ): Promise<ClaimNextGithubCheckRunIntentOutcome>;
+
   fulfill(
     input: FulfillGithubCheckRunIntentInput,
   ): Promise<FulfillGithubCheckRunIntentOutcome>;
+
+  retry(
+    input: RetryGithubCheckRunIntentInput,
+  ): Promise<RetryGithubCheckRunIntentOutcome>;
+
+  abandon(
+    input: AbandonGithubCheckRunIntentInput,
+  ): Promise<AbandonGithubCheckRunIntentOutcome>;
 }
 
 export type GithubCheckRunIntentPersistenceErrorCode =
@@ -91,6 +158,8 @@ export type GithubCheckRunIntentPersistenceErrorCode =
   | 'STALE_PULL_REQUEST_HEAD'
   | 'INSTALLATION_NOT_ACTIVE'
   | 'REPOSITORY_ACCESS_REVOKED'
+  | 'PULL_REQUEST_NOT_OPEN'
+  | 'UNSAFE_GITHUB_ID'
   | 'INTENT_NOT_FOUND'
   | 'PERSISTENCE_CONFLICT';
 

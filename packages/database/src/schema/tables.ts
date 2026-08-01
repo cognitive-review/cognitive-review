@@ -470,6 +470,13 @@ export const githubCheckRuns = pgTable(
     claimGeneration: integer('claim_generation').default(0).notNull(),
     leaseOwner: varchar('lease_owner', { length: 255 }),
     leaseExpiresAt: timestampColumn('lease_expires_at'),
+    creationAttemptCount: integer('creation_attempt_count')
+      .default(0)
+      .notNull(),
+    maxAttempts: integer('max_attempts').default(5).notNull(),
+    nextAttemptAt: timestampColumn('next_attempt_at').defaultNow().notNull(),
+    lastErrorCode: varchar('last_error_code', { length: 64 }),
+    abandonedAt: timestampColumn('abandoned_at'),
     createdAt: timestampColumn('created_at').defaultNow().notNull(),
     updatedAt: timestampColumn('updated_at').defaultNow().notNull(),
   },
@@ -495,6 +502,11 @@ export const githubCheckRuns = pgTable(
     index('github_check_runs_unfulfilled_lease_idx')
       .on(table.leaseExpiresAt, table.createdAt)
       .where(sql`${table.githubCheckRunId} is null`),
+    index('github_check_runs_creation_poll_idx')
+      .on(table.nextAttemptAt, table.leaseExpiresAt, table.createdAt)
+      .where(
+        sql`${table.githubCheckRunId} is null and ${table.abandonedAt} is null`,
+      ),
     check(
       'github_check_runs_completion_state',
       sql`(
@@ -506,6 +518,22 @@ export const githubCheckRuns = pgTable(
     check(
       'github_check_runs_claim_generation_nonnegative',
       sql`${table.claimGeneration} >= 0`,
+    ),
+    check(
+      'github_check_runs_creation_attempt_count_nonnegative',
+      sql`${table.creationAttemptCount} >= 0`,
+    ),
+    check(
+      'github_check_runs_max_attempts_positive',
+      sql`${table.maxAttempts} > 0`,
+    ),
+    check(
+      'github_check_runs_creation_attempts_within_limit',
+      sql`${table.creationAttemptCount} <= ${table.maxAttempts}`,
+    ),
+    check(
+      'github_check_runs_last_error_code_safe',
+      sql`${table.lastErrorCode} is null or ${table.lastErrorCode} ~ '^[A-Z][A-Z0-9_]{0,63}$'`,
     ),
     check(
       'github_check_runs_lease_pair',
@@ -525,6 +553,18 @@ export const githubCheckRuns = pgTable(
       sql`${table.githubCheckRunId} is null or (
         ${table.leaseOwner} is null and ${table.leaseExpiresAt} is null
       )`,
+    ),
+    check(
+      'github_check_runs_abandoned_unfulfilled',
+      sql`${table.abandonedAt} is null or (
+        ${table.githubCheckRunId} is null
+        and ${table.leaseOwner} is null
+        and ${table.leaseExpiresAt} is null
+      )`,
+    ),
+    check(
+      'github_check_runs_abandoned_error_code',
+      sql`${table.abandonedAt} is null or ${table.lastErrorCode} is not null`,
     ),
   ],
 );

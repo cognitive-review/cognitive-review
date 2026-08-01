@@ -41,9 +41,38 @@ const optionalSecret = z.preprocess(
 
 const appUrlSchema = z
   .url('APP_URL must be a valid URL')
+  .max(2_048, 'APP_URL must contain at most 2048 characters')
   .refine((value) => /^https?:\/\//i.test(value), {
     message: 'APP_URL must use http or https',
-  });
+  })
+  .refine(
+    (value) => {
+      if (!URL.canParse(value)) {
+        return true;
+      }
+      const url = new URL(value);
+      return (
+        url.protocol === 'https:' ||
+        (url.protocol === 'http:' &&
+          ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))
+      );
+    },
+    {
+      message: 'APP_URL must use HTTPS unless it is a loopback development URL',
+    },
+  )
+  .refine(
+    (value) => {
+      if (!URL.canParse(value)) {
+        return true;
+      }
+      const url = new URL(value);
+      return url.username.length === 0 && url.password.length === 0;
+    },
+    {
+      message: 'APP_URL must not contain credentials',
+    },
+  );
 
 const databaseUrlSchema = z
   .url('DATABASE_URL must be a valid URL')
@@ -203,6 +232,19 @@ export const runtimeEnvironmentSchema = z
     saasRuntimeEnvironmentSchema,
     selfHostedRuntimeEnvironmentSchema,
   ])
+  .superRefine((environment, context) => {
+    if (
+      environment.NODE_ENV === 'production' &&
+      URL.canParse(environment.APP_URL) &&
+      new URL(environment.APP_URL).protocol !== 'https:'
+    ) {
+      context.addIssue({
+        code: 'custom',
+        path: ['APP_URL'],
+        message: 'APP_URL must use HTTPS in production',
+      });
+    }
+  })
   .transform((environment): RuntimeConfiguration => {
     const common = toCommonRuntimeConfiguration(environment);
 

@@ -5,6 +5,7 @@ import type {
   Repository,
   WebhookDelivery,
 } from './schema/index.js';
+import type { ReserveGithubCheckRunIntentOutcome } from './github-check-run-intents.types.js';
 
 export type GithubInstallationLifecycleStatus =
   'ACTIVE' | 'SUSPENDED' | 'DELETED';
@@ -209,6 +210,12 @@ export type GenerateQuizJobReconciliation =
       supersededJobs: readonly BackgroundJob[];
     };
 
+export type PullRequestCheckRunIntentReconciliation =
+  | ReserveGithubCheckRunIntentOutcome
+  | {
+      kind: 'pull_request_closed';
+    };
+
 export interface ReconcileGenerateQuizJobInput {
   githubRepositoryId: bigint;
   pullRequestNumber: number;
@@ -247,6 +254,7 @@ export type PersistPullRequestWebhookOutcome =
       pullRequest: PullRequest;
       pullRequestDisposition: PullRequestWriteDisposition;
       job: GenerateQuizJobReconciliation;
+      checkRunIntent: PullRequestCheckRunIntentReconciliation;
       delivery: WebhookDelivery;
     }
   | {

@@ -12,13 +12,13 @@ const headShaSchema = z
   .string()
   .regex(/^[0-9a-f]{40}$/, 'head SHA must be a full 40-character SHA');
 
-const repositoryComponentSchema = z
+const repositoryNameSchema = z
   .string()
   .min(1)
   .max(100)
   .regex(
-    /^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?$/,
-    'repository owner and name must be valid GitHub path components',
+    /^[A-Za-z0-9_.-]+$/,
+    'repository name must be a valid GitHub path component',
   );
 
 const githubLoginSchema = z
@@ -35,10 +35,14 @@ const httpsUrlSchema = z
   .max(2_048)
   .superRefine((value, context) => {
     const url = new URL(value);
-    if (url.protocol !== 'https:') {
+    const isLoopbackHttp =
+      url.protocol === 'http:' &&
+      ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+    if (url.protocol !== 'https:' && !isLoopbackHttp) {
       context.addIssue({
         code: 'custom',
-        message: 'GitHub details URLs must use HTTPS',
+        message:
+          'GitHub details URLs must use HTTPS unless they target loopback development',
       });
     }
 
@@ -71,10 +75,18 @@ export const githubAppCredentialsSchema = z.strictObject({
 
 export const installationIdSchema = githubIdSchema;
 
+export const githubRequestTimeoutOptionsSchema = z.strictObject({
+  requestTimeoutMs: z
+    .number()
+    .int()
+    .positive()
+    .max(59_000, 'GitHub request timeout must remain below 60 seconds'),
+});
+
 export const pullRequestTargetSchema = z.strictObject({
   repositoryId: githubIdSchema,
-  owner: repositoryComponentSchema,
-  repository: repositoryComponentSchema,
+  owner: githubLoginSchema,
+  repository: repositoryNameSchema,
   pullRequestId: githubIdSchema,
   pullRequestNumber: pullRequestNumberSchema,
   headSha: headShaSchema,

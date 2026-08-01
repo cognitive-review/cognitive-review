@@ -110,6 +110,25 @@ describe('MVP database schema', () => {
         'claim_generation',
         'lease_owner',
         'lease_expires_at',
+        'creation_attempt_count',
+        'max_attempts',
+        'next_attempt_at',
+        'last_error_code',
+        'abandoned_at',
+      ]),
+    );
+    const checkRunConfig = getTableConfig(githubCheckRuns);
+    expect(checkRunConfig.indexes.map((index) => index.config.name)).toContain(
+      'github_check_runs_creation_poll_idx',
+    );
+    expect(checkRunConfig.checks.map((check) => check.name)).toEqual(
+      expect.arrayContaining([
+        'github_check_runs_creation_attempt_count_nonnegative',
+        'github_check_runs_max_attempts_positive',
+        'github_check_runs_creation_attempts_within_limit',
+        'github_check_runs_last_error_code_safe',
+        'github_check_runs_abandoned_unfulfilled',
+        'github_check_runs_abandoned_error_code',
       ]),
     );
     expect(uniqueColumnSets(githubComments)).toContainEqual([

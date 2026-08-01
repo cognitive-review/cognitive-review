@@ -2,6 +2,10 @@ import { and, eq, inArray, lte, ne, or, sql } from 'drizzle-orm';
 import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
 import { z } from 'zod';
 
+import {
+  createGithubCheckRunIntentForPersistedPullRequest,
+  reserveGithubCheckRunIntentInTransaction,
+} from './github-check-run-intents.js';
 import type * as databaseSchema from './schema/index.js';
 import {
   backgroundJobs,
@@ -2009,6 +2013,19 @@ class DrizzleGithubWebhookPersistence<
         },
         now,
       );
+      const checkRunIntent =
+        job.kind === 'pull_request_closed'
+          ? ({ kind: 'pull_request_closed' } as const)
+          : await reserveGithubCheckRunIntentInTransaction(
+              transaction,
+              {
+                intent: createGithubCheckRunIntentForPersistedPullRequest(
+                  repository,
+                  pullRequest,
+                ),
+              },
+              now,
+            );
       const delivery = await transitionWebhookDelivery(
         transaction,
         {
@@ -2026,6 +2043,7 @@ class DrizzleGithubWebhookPersistence<
         pullRequest,
         pullRequestDisposition: pullRequestOutcome.kind,
         job,
+        checkRunIntent,
         delivery,
       };
     });

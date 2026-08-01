@@ -76,8 +76,48 @@ function checkRunIntent(headSha = HEAD_SHA) {
   });
 }
 
+function secondCheckRunIntent() {
+  return createCognitiveReviewCheckRunIntent({
+    repositoryId: 30_001,
+    owner: 'synthetic-org',
+    repository: 'review-service',
+    pullRequestId: 40_002,
+    pullRequestNumber: 18,
+    headSha: HEAD_SHA,
+  });
+}
+
 async function reserveIntent() {
   return persistence.reserve({ intent: checkRunIntent() });
+}
+
+async function reserveSecondIntent() {
+  const [repository] = await database.select().from(repositories);
+  if (repository === undefined) {
+    throw new Error('Expected the synthetic repository');
+  }
+  await database.insert(pullRequests).values({
+    repositoryId: repository.id,
+    githubPullRequestId: 40_002n,
+    number: 18,
+    title: 'Add a second synthetic Check Run creation',
+    body: 'Second synthetic pull request fixture.',
+    state: 'OPEN',
+    isDraft: false,
+    authorGithubUserId: 50_002n,
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+    htmlUrl: 'https://github.com/synthetic-org/review-service/pull/18',
+    openedAt: new Date('2026-08-01T09:05:00.000Z'),
+    githubUpdatedAt: new Date('2026-08-01T09:35:00.000Z'),
+    createdAt: NOW,
+    updatedAt: NOW,
+  });
+  return persistence.reserve({ intent: secondCheckRunIntent() });
+}
+
+async function claimNext(claimantId = 'worker-a', leaseDurationSeconds = 60) {
+  return persistence.claimNext({ claimantId, leaseDurationSeconds });
 }
 
 async function capturePersistenceError(
@@ -228,6 +268,18 @@ describe('GitHub Check Run intent persistence', () => {
         detailsUrl: 'http://app.cognitivereview.dev/q/synthetic-quiz',
       }),
     );
+    const retryError = await capturePersistenceError(
+      persistence.retry({
+        claim: {
+          externalId: checkRunIntent().externalId,
+          claimantId: 'worker-a',
+          generation: 1,
+          leaseExpiresAt: new Date(NOW),
+        },
+        retryAfterSeconds: 86_401,
+        safeErrorCode: 'GITHUB_TIMEOUT',
+      }),
+    );
 
     expect(deterministicError).toMatchObject({ code: 'INVALID_INPUT' });
     expect(deterministicError.issues.map((issue) => issue.path)).toContain(
@@ -240,6 +292,10 @@ describe('GitHub Check Run intent persistence', () => {
     expect(fulfillError).toMatchObject({ code: 'INVALID_INPUT' });
     expect(fulfillError.issues.map((issue) => issue.path)).toContain(
       'detailsUrl',
+    );
+    expect(retryError).toMatchObject({ code: 'INVALID_INPUT' });
+    expect(retryError.issues.map((issue) => issue.path)).toContain(
+      'retryAfterSeconds',
     );
     expect(await database.select().from(githubCheckRuns)).toHaveLength(0);
   });
@@ -307,6 +363,289 @@ describe('GitHub Check Run intent persistence', () => {
     ]);
     const claimed = outcomes.find((outcome) => outcome.kind === 'claimed');
     expect(claimed?.claim.generation).toBe(1);
+  });
+
+  it('lets only one worker discover and claim the next eligible creation', async () => {
+    await reserveIntent();
+
+    const outcomes = await Promise.all([
+      claimNext('discovery-worker-a'),
+      claimNext('discovery-worker-b'),
+    ]);
+
+    expect(outcomes.map((outcome) => outcome.kind).sort()).toEqual([
+      'claimed',
+      'none_available',
+    ]);
+    const claimed = outcomes.find((outcome) => outcome.kind === 'claimed');
+    expect(claimed).toMatchObject({
+      kind: 'claimed',
+      installationId: 10_001,
+      target: {
+        repositoryId: 30_001,
+        owner: 'synthetic-org',
+        repository: 'review-service',
+        pullRequestId: 40_001,
+        pullRequestNumber: 17,
+        headSha: HEAD_SHA,
+      },
+      intent: {
+        creationAttemptCount: 1,
+        maxAttempts: 5,
+      },
+      claim: { generation: 1 },
+    });
+  });
+
+  it('lets concurrent workers claim distinct eligible creations', async () => {
+    await reserveIntent();
+    await reserveSecondIntent();
+
+    const outcomes = await Promise.all([
+      claimNext('discovery-worker-a'),
+      claimNext('discovery-worker-b'),
+    ]);
+
+    expect(outcomes.every((outcome) => outcome.kind === 'claimed')).toBe(true);
+    expect(
+      outcomes.flatMap((outcome) =>
+        outcome.kind === 'claimed' ? [outcome.claim.externalId] : [],
+      ),
+    ).toEqual(
+      expect.arrayContaining([
+        checkRunIntent().externalId,
+        secondCheckRunIntent().externalId,
+      ]),
+    );
+  });
+
+  it('durably schedules a Retry-After time and rediscovers only when due', async () => {
+    await reserveIntent();
+    const first = await claimNext('rate-limited-worker');
+    if (first.kind !== 'claimed') {
+      throw new Error('Expected a discoverable claim');
+    }
+    const nextAttemptAt = new Date('2026-08-01T10:02:00.000Z');
+
+    const retried = await persistence.retry({
+      claim: first.claim,
+      retryAfterSeconds: 120,
+      safeErrorCode: 'GITHUB_RATE_LIMITED',
+    });
+
+    expect(retried).toMatchObject({
+      kind: 'retried',
+      intent: {
+        nextAttemptAt,
+        lastErrorCode: 'GITHUB_RATE_LIMITED',
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        abandonedAt: null,
+      },
+    });
+    currentTime = new Date('2026-08-01T10:01:59.999Z');
+    expect(await claimNext('early-worker')).toEqual({
+      kind: 'none_available',
+    });
+    currentTime = nextAttemptAt;
+    const recovered = await claimNext('retry-worker');
+    expect(recovered).toMatchObject({
+      kind: 'claimed',
+      intent: { creationAttemptCount: 2 },
+      claim: { claimantId: 'retry-worker', generation: 2 },
+    });
+  });
+
+  it('persists only validated safe error codes', async () => {
+    await reserveIntent();
+    const claimed = await claimNext('safe-error-worker');
+    if (claimed.kind !== 'claimed') {
+      throw new Error('Expected a discoverable claim');
+    }
+
+    const error = await capturePersistenceError(
+      persistence.retry({
+        claim: claimed.claim,
+        retryAfterSeconds: 120,
+        safeErrorCode: 'provider said token ghp_synthetic',
+      }),
+    );
+    const [intent] = await database.select().from(githubCheckRuns);
+
+    expect(error.code).toBe('INVALID_INPUT');
+    expect(error.issues.map((issue) => issue.path)).toContain('safeErrorCode');
+    expect(intent).toMatchObject({
+      lastErrorCode: null,
+      leaseOwner: claimed.claim.claimantId,
+      claimGeneration: claimed.claim.generation,
+    });
+  });
+
+  it('fences retry and abandon after an expired claim is reclaimed', async () => {
+    await reserveIntent();
+    const first = await claimNext('stale-worker', 30);
+    if (first.kind !== 'claimed') {
+      throw new Error('Expected a first discoverable claim');
+    }
+    currentTime = new Date('2026-08-01T10:00:31.000Z');
+    const current = await claimNext('current-worker', 60);
+    if (current.kind !== 'claimed') {
+      throw new Error('Expected an expired lease reclaim');
+    }
+
+    const staleRetry = await persistence.retry({
+      claim: first.claim,
+      retryAfterSeconds: 269,
+      safeErrorCode: 'GITHUB_TIMEOUT',
+    });
+    const staleAbandon = await persistence.abandon({
+      claim: first.claim,
+      safeErrorCode: 'GITHUB_FORBIDDEN',
+    });
+    const abandoned = await persistence.abandon({
+      claim: current.claim,
+      safeErrorCode: 'GITHUB_FORBIDDEN',
+    });
+
+    expect(staleRetry.kind).toBe('claim_lost');
+    expect(staleAbandon.kind).toBe('claim_lost');
+    expect(abandoned).toMatchObject({
+      kind: 'abandoned',
+      intent: {
+        creationAttemptCount: 2,
+        lastErrorCode: 'GITHUB_FORBIDDEN',
+        abandonedAt: currentTime,
+        leaseOwner: null,
+        leaseExpiresAt: null,
+      },
+    });
+    expect(await claimNext('later-worker')).toEqual({
+      kind: 'none_available',
+    });
+  });
+
+  it('automatically abandons a retry when the maximum attempt is consumed', async () => {
+    const reserved = await reserveIntent();
+    await database
+      .update(githubCheckRuns)
+      .set({ maxAttempts: 1 })
+      .where(eq(githubCheckRuns.id, reserved.intent.id));
+    const claimed = await claimNext('final-worker');
+    if (claimed.kind !== 'claimed') {
+      throw new Error('Expected the final allowed claim');
+    }
+
+    const outcome = await persistence.retry({
+      claim: claimed.claim,
+      retryAfterSeconds: 600,
+      safeErrorCode: 'GITHUB_TRANSIENT_FAILURE',
+    });
+
+    expect(outcome).toMatchObject({
+      kind: 'abandoned',
+      intent: {
+        creationAttemptCount: 1,
+        maxAttempts: 1,
+        lastErrorCode: 'GITHUB_TRANSIENT_FAILURE',
+        abandonedAt: NOW,
+      },
+    });
+    expect(await claimNext('too-late-worker')).toEqual({
+      kind: 'none_available',
+    });
+  });
+
+  it('abandons an exhausted claim after its final worker lease is lost', async () => {
+    const reserved = await reserveIntent();
+    await database
+      .update(githubCheckRuns)
+      .set({ maxAttempts: 1 })
+      .where(eq(githubCheckRuns.id, reserved.intent.id));
+    const claimed = await claimNext('crashed-final-worker', 30);
+    if (claimed.kind !== 'claimed') {
+      throw new Error('Expected the final allowed claim');
+    }
+    currentTime = new Date('2026-08-01T10:00:31.000Z');
+
+    expect(await claimNext('recovery-worker')).toEqual({
+      kind: 'none_available',
+    });
+    const [intent] = await database.select().from(githubCheckRuns);
+    expect(intent).toMatchObject({
+      abandonedAt: currentTime,
+      lastErrorCode: 'MAX_ATTEMPTS_EXHAUSTED',
+      leaseOwner: null,
+      leaseExpiresAt: null,
+    });
+  });
+
+  it('excludes stale, closed, inactive, and revoked intents from discovery', async () => {
+    await reserveIntent();
+    await database
+      .update(pullRequests)
+      .set({ headSha: STALE_HEAD_SHA })
+      .where(eq(pullRequests.githubPullRequestId, 40_001n));
+    expect(await claimNext('stale-head-worker')).toEqual({
+      kind: 'none_available',
+    });
+
+    await database
+      .update(pullRequests)
+      .set({ headSha: HEAD_SHA, state: 'CLOSED', closedAt: NOW })
+      .where(eq(pullRequests.githubPullRequestId, 40_001n));
+    expect(await claimNext('closed-worker')).toEqual({
+      kind: 'none_available',
+    });
+
+    await database
+      .update(pullRequests)
+      .set({ state: 'OPEN', closedAt: null })
+      .where(eq(pullRequests.githubPullRequestId, 40_001n));
+    await database
+      .update(githubInstallations)
+      .set({ status: 'SUSPENDED' })
+      .where(eq(githubInstallations.githubInstallationId, 10_001n));
+    expect(await claimNext('inactive-worker')).toEqual({
+      kind: 'none_available',
+    });
+
+    await database
+      .update(githubInstallations)
+      .set({ status: 'ACTIVE' })
+      .where(eq(githubInstallations.githubInstallationId, 10_001n));
+    await database
+      .update(repositories)
+      .set({ accessRevokedAt: NOW })
+      .where(eq(repositories.githubRepositoryId, 30_001n));
+    expect(await claimNext('revoked-worker')).toEqual({
+      kind: 'none_available',
+    });
+    const [intent] = await database.select().from(githubCheckRuns);
+    expect(intent).toMatchObject({
+      creationAttemptCount: 0,
+      claimGeneration: 0,
+      leaseOwner: null,
+    });
+  });
+
+  it('rejects unsafe persisted GitHub IDs without mutating the claim', async () => {
+    await reserveIntent();
+    const unsafeRepositoryId = BigInt(Number.MAX_SAFE_INTEGER) + 1n;
+    await database
+      .update(repositories)
+      .set({ githubRepositoryId: unsafeRepositoryId })
+      .where(eq(repositories.githubRepositoryId, 30_001n));
+
+    const error = await capturePersistenceError(claimNext('unsafe-id-worker'));
+    const [intent] = await database.select().from(githubCheckRuns);
+
+    expect(error.code).toBe('UNSAFE_GITHUB_ID');
+    expect(intent).toMatchObject({
+      creationAttemptCount: 0,
+      claimGeneration: 0,
+      leaseOwner: null,
+      leaseExpiresAt: null,
+    });
   });
 
   it('refuses a queued intent when the pull request head changes before claim', async () => {
@@ -667,6 +1006,42 @@ describe('GitHub Check Run intent persistence', () => {
     expect(conflicting.kind).toBe('claim_lost');
   });
 
+  it('allows loopback HTTP details URLs while rejecting external HTTP', async () => {
+    await reserveIntent();
+    const claimed = await persistence.claim({
+      externalId: checkRunIntent().externalId,
+      claimantId: 'local-development-worker',
+      leaseDurationSeconds: 60,
+    });
+    if (claimed.kind !== 'claimed') {
+      throw new Error('Expected a local-development claim');
+    }
+
+    const fulfilled = await persistence.fulfill({
+      claim: claimed.claim,
+      githubCheckRunId: 70_001,
+      detailsUrl: 'http://localhost:3000/q/synthetic-quiz',
+    });
+    expect(fulfilled).toMatchObject({
+      kind: 'fulfilled',
+      intent: {
+        detailsUrl: 'http://localhost:3000/q/synthetic-quiz',
+      },
+    });
+
+    const externalError = await capturePersistenceError(
+      persistence.fulfill({
+        claim: claimed.claim,
+        githubCheckRunId: 70_001,
+        detailsUrl: 'http://app.cognitivereview.dev/q/synthetic-quiz',
+      }),
+    );
+    expect(externalError).toMatchObject({ code: 'INVALID_INPUT' });
+    expect(externalError.issues.map((issue) => issue.path)).toContain(
+      'detailsUrl',
+    );
+  });
+
   it('retains provider ID uniqueness across immutable intents', async () => {
     await reserveIntent();
     const firstClaim = await persistence.claim({
@@ -787,12 +1162,21 @@ describe('GitHub Check Run intent persistence', () => {
         legacyDatabase,
         '0002_github_check_run_intents.sql',
       );
+      await applyMigrationFile(legacyDatabase, '0003_check_run_dispatch.sql');
       const migrated = await legacyDatabase.query<{
         external_id: string;
         github_check_run_id: number;
         claim_generation: number;
+        creation_attempt_count: number;
+        max_attempts: number;
+        next_attempt_at: Date;
+        last_error_code: string | null;
+        abandoned_at: Date | null;
       }>(
-        'SELECT external_id, github_check_run_id, claim_generation FROM github_check_runs',
+        `SELECT external_id, github_check_run_id, claim_generation,
+          creation_attempt_count, max_attempts, next_attempt_at,
+          last_error_code, abandoned_at
+        FROM github_check_runs`,
       );
       const columns = await legacyDatabase.query<{
         column_name: string;
@@ -805,13 +1189,17 @@ describe('GitHub Check Run intent persistence', () => {
         ORDER BY column_name
       `);
 
-      expect(migrated.rows).toEqual([
-        {
-          external_id: checkRunIntent().externalId,
-          github_check_run_id: 70_001,
-          claim_generation: 0,
-        },
-      ]);
+      expect(migrated.rows).toHaveLength(1);
+      expect(migrated.rows[0]).toMatchObject({
+        external_id: checkRunIntent().externalId,
+        github_check_run_id: 70_001,
+        claim_generation: 0,
+        creation_attempt_count: 0,
+        max_attempts: 5,
+        last_error_code: null,
+        abandoned_at: null,
+      });
+      expect(migrated.rows[0]?.next_attempt_at).toBeInstanceOf(Date);
       expect(columns.rows).toEqual([
         { column_name: 'external_id', is_nullable: 'NO' },
         { column_name: 'github_check_run_id', is_nullable: 'YES' },

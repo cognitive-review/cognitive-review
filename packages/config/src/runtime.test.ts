@@ -88,6 +88,7 @@ describe('runtime environment configuration', () => {
       DEPLOYMENT_MODE: 'self_hosted',
       OPENROUTER_API_KEY: 'sk-or-self-hosted',
       NODE_ENV: 'production',
+      APP_URL: 'https://app.cognitivereview.dev',
       PORT: '43123',
       DEFAULT_OPENROUTER_MODEL: 'openai/gpt-5',
       MAX_DIFF_CHARACTERS: '1000',
@@ -185,6 +186,9 @@ describe('runtime environment configuration', () => {
     ['DATABASE_URL', 'https://example.com'],
     ['DATABASE_URL', 'not a URL'],
     ['APP_URL', 'ftp://example.com'],
+    ['APP_URL', 'http://example.com'],
+    ['APP_URL', 'https://user:secret@example.com'],
+    ['APP_URL', `https://example.com/${'a'.repeat(2_048)}`],
     ['APP_URL', 'not a URL'],
     ['GITHUB_APP_ID', 'not-a-number'],
     ['GITHUB_APP_ID', '0'],
@@ -206,6 +210,23 @@ describe('runtime environment configuration', () => {
     expect(result.success).toBe(false);
     if (!result.success) {
       expect(result.error.issues.map((issue) => issue.path)).toContain(name);
+    }
+  });
+
+  it('rejects a loopback HTTP APP_URL in production', () => {
+    const result = safeParseRuntimeEnvironment({
+      ...commonEnvironment(),
+      APP_URL: 'http://localhost:3000',
+      DEPLOYMENT_MODE: 'self_hosted',
+      NODE_ENV: 'production',
+      OPENROUTER_API_KEY: 'sk-or-self-hosted',
+    });
+
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error.issues).toContainEqual(
+        expect.objectContaining({ path: 'APP_URL' }),
+      );
     }
   });
 

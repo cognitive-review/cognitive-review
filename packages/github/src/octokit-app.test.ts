@@ -36,6 +36,39 @@ const unusedRequestAdapter: GitHubRequestAdapter = {
   },
 };
 
+const TARGET = {
+  repositoryId: 98_765,
+  owner: 'cognitive-review',
+  repository: 'cognitive-review',
+  pullRequestId: 45_678,
+  pullRequestNumber: 42,
+  headSha: '0123456789abcdef0123456789abcdef01234567',
+} as const;
+const DETAILS_URL = 'https://app.cognitivereview.dev/pull-requests/42';
+
+function requestSignal(
+  parameters: Readonly<Record<string, unknown>>,
+): AbortSignal {
+  const request = parameters['request'];
+  if (typeof request !== 'object' || request === null) {
+    throw new Error('Expected Octokit request options');
+  }
+
+  const signal: unknown = Reflect.get(request, 'signal');
+  if (!(signal instanceof AbortSignal)) {
+    throw new Error('Expected an AbortSignal in Octokit request options');
+  }
+
+  return signal;
+}
+
+function abortReason(signal: AbortSignal): Error {
+  const reason: unknown = Reflect.get(signal, 'reason');
+  return reason instanceof Error
+    ? reason
+    : new Error('Synthetic GitHub request was aborted');
+}
+
 class RecordingAppAdapterFactory implements GitHubAppAdapterFactory {
   readonly credentials: GitHubAppCredentials[] = [];
   readonly installationIds: number[] = [];
@@ -193,6 +226,123 @@ describe('GitHub App installation client factory', () => {
       expect(appAdapterFactory.credentials).toHaveLength(0);
     },
   );
+
+  it.each([0, -1, 1.5, 60_000, Number.NaN])(
+    'rejects invalid request timeout %s before invoking Octokit',
+    async (requestTimeoutMs) => {
+      const appAdapterFactory = new RecordingAppAdapterFactory();
+      const error = await captureProviderError(() =>
+        createGitHubAppClientFactory(
+          { appId: 12_345, privateKey: PRIVATE_KEY },
+          { appAdapterFactory, requestTimeoutMs },
+        ),
+      );
+
+      expect(error).toMatchObject({
+        code: 'VALIDATION_FAILED',
+        kind: 'validation',
+        operation: 'create_installation_client',
+        retryable: false,
+      });
+      expect(error.issues[0]?.path).toBe('requestTimeoutMs');
+      expect(appAdapterFactory.credentials).toHaveLength(0);
+    },
+  );
+
+  it('passes an AbortSignal to Octokit, maps timeout safely, and retains the cached installation client', async () => {
+    const observedSignals: AbortSignal[] = [];
+    let requestCount = 0;
+    let installationAdapterCount = 0;
+    const requestAdapter: GitHubRequestAdapter = {
+      async request(route, parameters) {
+        requestCount += 1;
+        const signal = requestSignal(parameters);
+        observedSignals.push(signal);
+
+        if (requestCount === 1) {
+          return await new Promise((resolve, reject) => {
+            signal.addEventListener(
+              'abort',
+              () => {
+                reject(abortReason(signal));
+              },
+              { once: true },
+            );
+          });
+        }
+
+        if (route === 'GET /repos/{owner}/{repo}/commits/{ref}/check-runs') {
+          return { data: { total_count: 0, check_runs: [] } };
+        }
+
+        if (route === 'POST /repos/{owner}/{repo}/check-runs') {
+          return {
+            data: {
+              id: 765_432,
+              app: { id: 12_345 },
+              name: 'Cognitive Review',
+              head_sha: TARGET.headSha,
+              external_id: `cognitive-review:v1:${String(TARGET.repositoryId)}:${String(TARGET.pullRequestId)}:${TARGET.headSha}`,
+              details_url: DETAILS_URL,
+              status: 'in_progress',
+              conclusion: null,
+            },
+          };
+        }
+
+        throw new Error(`Unexpected route: ${route}`);
+      },
+    };
+    const appAdapterFactory: GitHubAppAdapterFactory = {
+      async create() {
+        await Promise.resolve();
+        return {
+          async getInstallationRequestAdapter() {
+            await Promise.resolve();
+            installationAdapterCount += 1;
+            return requestAdapter;
+          },
+        };
+      },
+    };
+    const factory = createGitHubAppClientFactory(
+      { appId: 12_345, privateKey: PRIVATE_KEY },
+      { appAdapterFactory, requestTimeoutMs: 10 },
+    );
+    const client = await factory.forInstallation(67_890);
+
+    const error = await captureProviderError(
+      client.createCheckRun({ target: TARGET, detailsUrl: DETAILS_URL }),
+    );
+    expect(error).toMatchObject({
+      code: 'TRANSIENT_FAILURE',
+      kind: 'rate_limit_or_transient',
+      operation: 'reconcile_check_run',
+      message: 'GitHub is temporarily unavailable; retry the request',
+      retryable: true,
+      status: null,
+      retryAfterSeconds: null,
+    });
+    expect(observedSignals[0]?.aborted).toBe(true);
+    expect(JSON.stringify(error)).not.toContain(TARGET.owner);
+    expect(JSON.stringify(error)).not.toContain(DETAILS_URL);
+
+    const cachedClient = await factory.forInstallation(67_890);
+    expect(cachedClient).toBe(client);
+    await expect(
+      cachedClient.createCheckRun({ target: TARGET, detailsUrl: DETAILS_URL }),
+    ).resolves.toMatchObject({
+      checkRunId: 765_432,
+      disposition: 'created',
+      status: 'in_progress',
+    });
+    expect(installationAdapterCount).toBe(1);
+    expect(requestCount).toBe(3);
+    expect(observedSignals).toHaveLength(3);
+    expect(observedSignals.slice(1).every((signal) => !signal.aborted)).toBe(
+      true,
+    );
+  });
 
   it('redacts credentials when Octokit installation authentication fails', async () => {
     class SyntheticAuthenticationError extends Error {
