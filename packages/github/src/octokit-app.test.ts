@@ -1,3 +1,5 @@
+import { generateKeyPairSync } from 'node:crypto';
+
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -9,11 +11,23 @@ import {
 } from './index';
 import { GitHubProviderError } from './provider-errors';
 
-const PRIVATE_KEY = [
+const PRIVATE_KEY = generateKeyPairSync('rsa', {
+  modulusLength: 2_048,
+})
+  .privateKey.export({ format: 'pem', type: 'pkcs8' })
+  .toString();
+
+const MALFORMED_PRIVATE_KEY = [
   '-----BEGIN RSA PRIVATE KEY-----',
   'c3ludGhldGljLW5vdC1hLXJlYWwta2V5',
   '-----END RSA PRIVATE KEY-----',
 ].join('\n');
+
+const NON_RSA_PRIVATE_KEY = generateKeyPairSync('ec', {
+  namedCurve: 'prime256v1',
+})
+  .privateKey.export({ format: 'pem', type: 'pkcs8' })
+  .toString();
 
 const unusedRequestAdapter: GitHubRequestAdapter = {
   async request() {
@@ -131,6 +145,33 @@ describe('GitHub App installation client factory', () => {
       expect(JSON.stringify(error)).not.toContain(testCase.privateKey);
     }
   });
+
+  it.each([
+    ['malformed PEM contents', MALFORMED_PRIVATE_KEY],
+    ['non-RSA private key', NON_RSA_PRIVATE_KEY],
+  ])(
+    'cryptographically rejects %s during default factory construction',
+    async (_label, privateKey) => {
+      const error = await captureProviderError(() =>
+        createGitHubAppClientFactory({ appId: 12_345, privateKey }),
+      );
+
+      expect(error).toMatchObject({
+        code: 'VALIDATION_FAILED',
+        kind: 'validation',
+        operation: 'create_installation_client',
+        retryable: false,
+        status: null,
+      });
+      expect(error.issues).toEqual([
+        {
+          path: 'privateKey',
+          message: 'GitHub App private key must be a valid RSA private key',
+        },
+      ]);
+      expect(JSON.stringify(error)).not.toContain(privateKey);
+    },
+  );
 
   it.each([0, -1, Number.MAX_SAFE_INTEGER + 1])(
     'rejects invalid installation ID %s before invoking Octokit',

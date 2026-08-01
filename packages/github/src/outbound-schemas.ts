@@ -186,8 +186,12 @@ export const upsertCommentInputSchema = z
 
 export const checkRunResponseSchema = z.object({
   id: githubIdSchema,
+  app: z.object({
+    id: githubIdSchema,
+  }),
   name: z.string(),
   head_sha: z.string(),
+  external_id: z.string().max(255).nullable(),
   details_url: z.string().nullable(),
   status: z.enum(['queued', 'in_progress', 'completed']),
   conclusion: z
@@ -204,9 +208,20 @@ export const checkRunResponseSchema = z.object({
     .nullable(),
 });
 
+export const checkRunListResponseSchema = z.object({
+  total_count: z.number().int().nonnegative(),
+  check_runs: z.array(checkRunResponseSchema),
+});
+
 export const issueCommentResponseSchema = z.object({
   id: githubIdSchema,
   body: z.string().nullable(),
+  issue_url: z.url(),
+  performed_via_github_app: z
+    .object({
+      id: githubIdSchema,
+    })
+    .nullable(),
 });
 
 export const issueCommentListResponseSchema = z.array(

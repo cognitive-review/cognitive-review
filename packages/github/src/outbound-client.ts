@@ -9,17 +9,23 @@ import {
   type GitHubProviderValidationIssue,
 } from './provider-errors';
 import {
+  checkRunListResponseSchema,
   checkRunResponseSchema,
   createCheckRunInputSchema,
   issueCommentListResponseSchema,
   issueCommentResponseSchema,
+  installationIdSchema,
+  pullRequestTargetSchema,
   updateCheckRunInputSchema,
   upsertCommentInputSchema,
 } from './outbound-schemas';
 import {
   COGNITIVE_REVIEW_CHECK_NAME,
+  COGNITIVE_REVIEW_CHECK_EXTERNAL_ID_PREFIX,
   COGNITIVE_REVIEW_COMMENT_MARKER,
   type CognitiveReviewGitHubClient,
+  type CognitiveReviewCheckRunIntent,
+  type CreateCognitiveReviewGitHubClientInput,
   type CreateCognitiveReviewCheckRunInput,
   type GitHubCheckRunReference,
   type GitHubOutboundRoute,
@@ -32,10 +38,14 @@ import {
 
 const COMMENT_PAGE_SIZE = 100;
 const MAX_COMMENT_PAGES = 100;
+const CHECK_RUN_PAGE_SIZE = 100;
+const MAX_CHECK_RUN_PAGES = 10;
 const MAX_COMMENT_BODY_LENGTH = 65_536;
 
 type ParsedUpdateCheckRunInput = z.infer<typeof updateCheckRunInputSchema>;
 type ParsedUpsertCommentInput = z.infer<typeof upsertCommentInputSchema>;
+type ParsedPullRequestTarget = z.infer<typeof pullRequestTargetSchema>;
+type ParsedCheckRunResponse = z.infer<typeof checkRunResponseSchema>;
 
 interface CompletedCheckOutput {
   readonly conclusion: 'action_required' | 'success' | 'failure' | 'cancelled';
@@ -74,6 +84,34 @@ function parseProviderResponse<T>(
   }
 
   return result.data;
+}
+
+function externalIdFor(target: ParsedPullRequestTarget): string {
+  return [
+    COGNITIVE_REVIEW_CHECK_EXTERNAL_ID_PREFIX,
+    String(target.repositoryId),
+    String(target.pullRequestId),
+    target.headSha,
+  ].join(':');
+}
+
+export function createCognitiveReviewCheckRunIntent(
+  target: GitHubPullRequestTarget,
+): CognitiveReviewCheckRunIntent {
+  const parsed = parseInput(
+    pullRequestTargetSchema,
+    target,
+    'create_check_run',
+  );
+  return Object.freeze({
+    ...parsed,
+    name: COGNITIVE_REVIEW_CHECK_NAME,
+    externalId: externalIdFor(parsed),
+  });
+}
+
+function pullRequestIssueUrl(target: ParsedPullRequestTarget): string {
+  return `https://api.github.com/repos/${target.owner}/${target.repository}/issues/${String(target.pullRequestNumber)}`;
 }
 
 function markdownDestination(value: string): string {
@@ -247,7 +285,10 @@ export function renderCognitiveReviewPullRequestComment(
 
 function referenceFor(
   target: GitHubPullRequestTarget,
+  appId: number,
   checkRunId: number,
+  externalId: string,
+  disposition: GitHubCheckRunReference['disposition'],
   status: GitHubCheckRunReference['status'],
   conclusion: GitHubCheckRunReference['conclusion'],
   detailsUrl: string,
@@ -255,7 +296,10 @@ function referenceFor(
   return Object.freeze({
     ...target,
     checkRunId,
+    appId,
     name: COGNITIVE_REVIEW_CHECK_NAME,
+    externalId,
+    disposition,
     status,
     conclusion,
     detailsUrl,
@@ -264,12 +308,15 @@ function referenceFor(
 
 function commentReferenceFor(
   target: GitHubPullRequestTarget,
+  appId: number,
   commentId: number,
   disposition: GitHubPullRequestCommentReference['disposition'],
 ): GitHubPullRequestCommentReference {
   return Object.freeze({
     ...target,
     commentId,
+    appId,
+    issueUrl: pullRequestIssueUrl(target),
     disposition,
   });
 }
@@ -277,7 +324,10 @@ function commentReferenceFor(
 class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
   private readonly commentLocks = new Map<string, Promise<void>>();
 
-  constructor(private readonly requestAdapter: GitHubRequestAdapter) {}
+  constructor(
+    private readonly appId: number,
+    private readonly requestAdapter: GitHubRequestAdapter,
+  ) {}
 
   async createCheckRun(
     input: CreateCognitiveReviewCheckRunInput,
@@ -287,6 +337,21 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
       input,
       'create_check_run',
     );
+    const intent = createCognitiveReviewCheckRunIntent(parsed.target);
+    const reconciled = await this.findCheckRun(intent, parsed.detailsUrl);
+    if (reconciled !== null) {
+      return referenceFor(
+        parsed.target,
+        this.appId,
+        reconciled.id,
+        intent.externalId,
+        'reconciled',
+        reconciled.status,
+        reconciled.conclusion,
+        parsed.detailsUrl,
+      );
+    }
+
     const data = await this.request(
       'create_check_run',
       'POST /repos/{owner}/{repo}/check-runs',
@@ -295,6 +360,7 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
         repo: parsed.target.repository,
         name: COGNITIVE_REVIEW_CHECK_NAME,
         head_sha: parsed.target.headSha,
+        external_id: intent.externalId,
         status: 'in_progress',
         details_url: parsed.detailsUrl,
         output: {
@@ -313,6 +379,8 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
       checkRunId: response.id,
       headSha: parsed.target.headSha,
       detailsUrl: parsed.detailsUrl,
+      externalId: intent.externalId,
+      appId: this.appId,
       status: 'in_progress',
       conclusion: null,
       operation: 'create_check_run',
@@ -320,7 +388,10 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
 
     return referenceFor(
       parsed.target,
+      this.appId,
       response.id,
+      intent.externalId,
+      'created',
       'in_progress',
       null,
       parsed.detailsUrl,
@@ -336,6 +407,7 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
       'update_check_run',
     );
     const output = completedCheckOutput(parsed);
+    const intent = createCognitiveReviewCheckRunIntent(parsed.target);
     const data = await this.request(
       'update_check_run',
       'PATCH /repos/{owner}/{repo}/check-runs/{check_run_id}',
@@ -344,6 +416,7 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
         repo: parsed.target.repository,
         check_run_id: parsed.checkRunId,
         name: COGNITIVE_REVIEW_CHECK_NAME,
+        external_id: intent.externalId,
         details_url: parsed.detailsUrl,
         status: 'completed',
         conclusion: output.conclusion,
@@ -363,6 +436,8 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
       checkRunId: parsed.checkRunId,
       headSha: parsed.target.headSha,
       detailsUrl: parsed.detailsUrl,
+      externalId: intent.externalId,
+      appId: this.appId,
       status: 'completed',
       conclusion: output.conclusion,
       operation: 'update_check_run',
@@ -370,7 +445,10 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
 
     return referenceFor(
       parsed.target,
+      this.appId,
       response.id,
+      intent.externalId,
+      'updated',
       'completed',
       output.conclusion,
       parsed.detailsUrl,
@@ -405,7 +483,12 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
             body,
           );
           if (updatedId !== null) {
-            return commentReferenceFor(parsed.target, updatedId, 'updated');
+            return commentReferenceFor(
+              parsed.target,
+              this.appId,
+              updatedId,
+              'updated',
+            );
           }
         }
       }
@@ -414,7 +497,12 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
         const recoveredCommentId = await this.findMarkedComment(parsed);
         if (recoveredCommentId === null) {
           const createdId = await this.createComment(parsed, body);
-          return commentReferenceFor(parsed.target, createdId, 'created');
+          return commentReferenceFor(
+            parsed.target,
+            this.appId,
+            createdId,
+            'created',
+          );
         }
 
         const updatedId = await this.updateComment(
@@ -423,7 +511,12 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
           body,
         );
         if (updatedId !== null) {
-          return commentReferenceFor(parsed.target, updatedId, 'recovered');
+          return commentReferenceFor(
+            parsed.target,
+            this.appId,
+            updatedId,
+            'recovered',
+          );
         }
       }
 
@@ -432,6 +525,78 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
         'update_pull_request_comment',
       );
     });
+  }
+
+  private async findCheckRun(
+    intent: CognitiveReviewCheckRunIntent,
+    detailsUrl: string,
+  ): Promise<
+    | (ParsedCheckRunResponse & {
+        readonly status: 'in_progress' | 'completed';
+      })
+    | null
+  > {
+    for (let page = 1; page <= MAX_CHECK_RUN_PAGES; page += 1) {
+      const data = await this.request(
+        'reconcile_check_run',
+        'GET /repos/{owner}/{repo}/commits/{ref}/check-runs',
+        {
+          owner: intent.owner,
+          repo: intent.repository,
+          ref: intent.headSha,
+          check_name: COGNITIVE_REVIEW_CHECK_NAME,
+          app_id: this.appId,
+          filter: 'all',
+          per_page: CHECK_RUN_PAGE_SIZE,
+          page,
+        },
+      );
+      const response = parseProviderResponse(
+        checkRunListResponseSchema,
+        data,
+        'reconcile_check_run',
+      );
+      const candidate = response.check_runs
+        .filter((checkRun) => checkRun.external_id === intent.externalId)
+        .sort((left, right) => left.id - right.id)[0];
+
+      if (candidate !== undefined) {
+        const status = candidate.status;
+        this.assertCheckRunResponse(candidate, {
+          checkRunId: candidate.id,
+          headSha: intent.headSha,
+          detailsUrl,
+          externalId: intent.externalId,
+          appId: this.appId,
+          status: candidate.status,
+          conclusion: candidate.conclusion,
+          operation: 'reconcile_check_run',
+        });
+        if (status === 'queued') {
+          throw invalidProviderResponse('reconcile_check_run', [
+            {
+              path: 'status',
+              message:
+                'a Cognitive Review check run cannot be reconciled in queued state',
+            },
+          ]);
+        }
+
+        return { ...candidate, status };
+      }
+
+      if (
+        response.check_runs.length < CHECK_RUN_PAGE_SIZE ||
+        page * CHECK_RUN_PAGE_SIZE >= response.total_count
+      ) {
+        return null;
+      }
+    }
+
+    throw toGitHubProviderError(
+      new Error('check run lookup exceeded GitHub pagination limit'),
+      'reconcile_check_run',
+    );
   }
 
   private async request(
@@ -453,9 +618,12 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
       readonly checkRunId: number;
       readonly headSha: string;
       readonly detailsUrl: string;
-      readonly status: 'in_progress' | 'completed';
-      readonly conclusion: CompletedCheckOutput['conclusion'] | null;
-      readonly operation: 'create_check_run' | 'update_check_run';
+      readonly externalId: string;
+      readonly appId: number;
+      readonly status: 'queued' | 'in_progress' | 'completed';
+      readonly conclusion: GitHubCheckRunReference['conclusion'];
+      readonly operation:
+        'reconcile_check_run' | 'create_check_run' | 'update_check_run';
     },
   ): void {
     const issues: GitHubProviderValidationIssue[] = [];
@@ -463,6 +631,12 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
       issues.push({
         path: 'id',
         message: 'check run ID does not match the requested resource',
+      });
+    }
+    if (response.app.id !== expected.appId) {
+      issues.push({
+        path: 'app.id',
+        message: 'check run App ID does not match the configured GitHub App',
       });
     }
     if (response.name !== COGNITIVE_REVIEW_CHECK_NAME) {
@@ -475,6 +649,12 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
       issues.push({
         path: 'head_sha',
         message: 'check run head SHA does not match the pull request target',
+      });
+    }
+    if (response.external_id !== expected.externalId) {
+      issues.push({
+        path: 'external_id',
+        message: 'check run external ID does not match the immutable intent',
       });
     }
     if (response.details_url !== expected.detailsUrl) {
@@ -493,6 +673,15 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
       issues.push({
         path: 'conclusion',
         message: 'check run conclusion does not match the requested state',
+      });
+    }
+    if (
+      (response.status === 'completed' && response.conclusion === null) ||
+      (response.status !== 'completed' && response.conclusion !== null)
+    ) {
+      issues.push({
+        path: 'conclusion',
+        message: 'check run status and conclusion are not a legal combination',
       });
     }
 
@@ -537,9 +726,7 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
       ]);
     }
 
-    return response.body?.includes(COGNITIVE_REVIEW_COMMENT_MARKER) === true
-      ? response.id
-      : null;
+    return this.isOwnedComment(response, input) ? response.id : null;
   }
 
   private async findMarkedComment(
@@ -562,9 +749,8 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
         data,
         'list_pull_request_comments',
       );
-      const markedComment = comments.find(
-        (comment) =>
-          comment.body?.includes(COGNITIVE_REVIEW_COMMENT_MARKER) === true,
+      const markedComment = comments.find((comment) =>
+        this.isOwnedComment(comment, input),
       );
       if (markedComment !== undefined) {
         return markedComment.id;
@@ -612,6 +798,7 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
     );
     this.assertCommentResponse(
       response,
+      input,
       commentId,
       body,
       'update_pull_request_comment',
@@ -640,6 +827,7 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
     );
     this.assertCommentResponse(
       response,
+      input,
       response.id,
       body,
       'create_pull_request_comment',
@@ -649,6 +837,7 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
 
   private assertCommentResponse(
     response: z.infer<typeof issueCommentResponseSchema>,
+    input: ParsedUpsertCommentInput,
     expectedId: number,
     expectedBody: string,
     operation: 'create_pull_request_comment' | 'update_pull_request_comment',
@@ -669,10 +858,33 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
         message: 'comment body does not match the rendered persistent comment',
       });
     }
+    if (response.issue_url !== pullRequestIssueUrl(input.target)) {
+      issues.push({
+        path: 'issue_url',
+        message: 'comment issue URL does not match the pull request target',
+      });
+    }
+    if (response.performed_via_github_app?.id !== this.appId) {
+      issues.push({
+        path: 'performed_via_github_app.id',
+        message: 'comment App ID does not match the configured GitHub App',
+      });
+    }
 
     if (issues.length > 0) {
       throw invalidProviderResponse(operation, issues);
     }
+  }
+
+  private isOwnedComment(
+    response: z.infer<typeof issueCommentResponseSchema>,
+    input: ParsedUpsertCommentInput,
+  ): boolean {
+    return (
+      response.body?.includes(COGNITIVE_REVIEW_COMMENT_MARKER) === true &&
+      response.issue_url === pullRequestIssueUrl(input.target) &&
+      response.performed_via_github_app?.id === this.appId
+    );
   }
 
   private async withCommentLock<T>(
@@ -698,7 +910,18 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
 }
 
 export function createCognitiveReviewGitHubClient(
-  requestAdapter: GitHubRequestAdapter,
+  input: CreateCognitiveReviewGitHubClientInput,
 ): CognitiveReviewGitHubClient {
-  return new CognitiveReviewGitHubClientImpl(requestAdapter);
+  const appIdResult = installationIdSchema.safeParse(input.appId);
+  if (!appIdResult.success) {
+    throw validationErrorFromZod(
+      'create_installation_client',
+      appIdResult.error,
+    );
+  }
+
+  return new CognitiveReviewGitHubClientImpl(
+    appIdResult.data,
+    input.requestAdapter,
+  );
 }

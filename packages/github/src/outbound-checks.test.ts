@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  createCognitiveReviewCheckRunIntent,
   createCognitiveReviewGitHubClient,
   type GitHubRequestAdapter,
   type GitHubRequestResponse,
@@ -11,6 +12,7 @@ import type { GitHubOutboundRoute } from './outbound-types';
 
 const HEAD_SHA = 'a'.repeat(40);
 const DETAILS_URL = 'https://app.cognitivereview.dev/q/synthetic-quiz';
+const APP_ID = 12_345;
 
 const TARGET = {
   repositoryId: 10_001,
@@ -20,6 +22,8 @@ const TARGET = {
   pullRequestNumber: 42,
   headSha: HEAD_SHA,
 } as const;
+
+const EXTERNAL_ID = `cognitive-review:v1:${String(TARGET.repositoryId)}:${String(TARGET.pullRequestId)}:${HEAD_SHA}`;
 
 interface RecordedRequest {
   readonly route: GitHubOutboundRoute;
@@ -51,13 +55,31 @@ function checkRunResponse(
 ): Readonly<Record<string, unknown>> {
   return {
     id,
+    app: { id: APP_ID },
     name: 'Cognitive Review',
     head_sha: HEAD_SHA,
+    external_id: EXTERNAL_ID,
     details_url: DETAILS_URL,
     status,
     conclusion,
     ignored_provider_body: 'must-not-cross-the-boundary',
   };
+}
+
+function checkRunListResponse(
+  checkRuns: readonly Readonly<Record<string, unknown>>[] = [],
+): Readonly<Record<string, unknown>> {
+  return {
+    total_count: checkRuns.length,
+    check_runs: checkRuns,
+  };
+}
+
+function clientFor(adapter: GitHubRequestAdapter) {
+  return createCognitiveReviewGitHubClient({
+    appId: APP_ID,
+    requestAdapter: adapter,
+  });
 }
 
 async function captureProviderError(
@@ -79,9 +101,10 @@ async function captureProviderError(
 describe('Cognitive Review check runs', () => {
   it('creates the exact in-progress Cognitive Review check for the head SHA', async () => {
     const adapter = new RecordingAdapter([
+      checkRunListResponse(),
       checkRunResponse(30_001, 'in_progress', null),
     ]);
-    const client = createCognitiveReviewGitHubClient(adapter);
+    const client = clientFor(adapter);
 
     const result = await client.createCheckRun({
       target: TARGET,
@@ -90,12 +113,26 @@ describe('Cognitive Review check runs', () => {
 
     expect(adapter.requests).toEqual([
       {
+        route: 'GET /repos/{owner}/{repo}/commits/{ref}/check-runs',
+        parameters: {
+          owner: TARGET.owner,
+          repo: TARGET.repository,
+          ref: HEAD_SHA,
+          check_name: 'Cognitive Review',
+          app_id: APP_ID,
+          filter: 'all',
+          per_page: 100,
+          page: 1,
+        },
+      },
+      {
         route: 'POST /repos/{owner}/{repo}/check-runs',
         parameters: {
           owner: TARGET.owner,
           repo: TARGET.repository,
           name: 'Cognitive Review',
           head_sha: HEAD_SHA,
+          external_id: EXTERNAL_ID,
           status: 'in_progress',
           details_url: DETAILS_URL,
           output: {
@@ -108,13 +145,119 @@ describe('Cognitive Review check runs', () => {
     expect(result).toEqual({
       ...TARGET,
       checkRunId: 30_001,
+      appId: APP_ID,
       name: 'Cognitive Review',
+      externalId: EXTERNAL_ID,
+      disposition: 'created',
       status: 'in_progress',
       conclusion: null,
       detailsUrl: DETAILS_URL,
     });
     expect(Object.isFrozen(result)).toBe(true);
     expect(JSON.stringify(result)).not.toContain('ignored_provider_body');
+  });
+
+  it('exposes a deterministic immutable intent for durable reconciliation', () => {
+    const intent = createCognitiveReviewCheckRunIntent(TARGET);
+
+    expect(intent).toEqual({
+      ...TARGET,
+      name: 'Cognitive Review',
+      externalId: EXTERNAL_ID,
+    });
+    expect(Object.isFrozen(intent)).toBe(true);
+    expect(
+      createCognitiveReviewCheckRunIntent({
+        ...TARGET,
+        pullRequestId: TARGET.pullRequestId + 1,
+      }).externalId,
+    ).not.toBe(intent.externalId);
+    expect(
+      createCognitiveReviewCheckRunIntent({
+        ...TARGET,
+        headSha: 'b'.repeat(40),
+      }).externalId,
+    ).not.toBe(intent.externalId);
+  });
+
+  it('reconciles an existing external intent without creating a duplicate', async () => {
+    const adapter = new RecordingAdapter([
+      checkRunListResponse([checkRunResponse(30_001, 'in_progress', null)]),
+    ]);
+
+    const result = await clientFor(adapter).createCheckRun({
+      target: TARGET,
+      detailsUrl: DETAILS_URL,
+    });
+
+    expect(adapter.requests).toHaveLength(1);
+    expect(adapter.requests[0]?.route).toBe(
+      'GET /repos/{owner}/{repo}/commits/{ref}/check-runs',
+    );
+    expect(result).toMatchObject({
+      checkRunId: 30_001,
+      externalId: EXTERNAL_ID,
+      disposition: 'reconciled',
+      status: 'in_progress',
+      conclusion: null,
+    });
+  });
+
+  it('reconciles a lost create response on retry without a second POST', async () => {
+    const requests: RecordedRequest[] = [];
+    let existingCheckRun: Readonly<Record<string, unknown>> | null = null;
+    let createCount = 0;
+    const adapter: GitHubRequestAdapter = {
+      async request(route, parameters) {
+        await Promise.resolve();
+        requests.push({ route, parameters });
+        if (route === 'GET /repos/{owner}/{repo}/commits/{ref}/check-runs') {
+          return {
+            data: checkRunListResponse(
+              existingCheckRun === null ? [] : [existingCheckRun],
+            ),
+          };
+        }
+
+        if (route === 'POST /repos/{owner}/{repo}/check-runs') {
+          createCount += 1;
+          existingCheckRun = checkRunResponse(30_001, 'in_progress', null);
+          const lostResponseError = new Error('synthetic lost response');
+          Object.assign(lostResponseError, { status: 503 });
+          throw lostResponseError;
+        }
+
+        throw new Error(`Unexpected route: ${route}`);
+      },
+    };
+
+    const firstError = await captureProviderError(
+      clientFor(adapter).createCheckRun({
+        target: TARGET,
+        detailsUrl: DETAILS_URL,
+      }),
+    );
+    const recovered = await clientFor(adapter).createCheckRun({
+      target: TARGET,
+      detailsUrl: DETAILS_URL,
+    });
+
+    expect(firstError).toMatchObject({
+      code: 'TRANSIENT_FAILURE',
+      operation: 'create_check_run',
+      retryable: true,
+    });
+    expect(createCount).toBe(1);
+    expect(
+      requests.filter(
+        (request) => request.route === 'POST /repos/{owner}/{repo}/check-runs',
+      ),
+    ).toHaveLength(1);
+    expect(recovered).toMatchObject({
+      checkRunId: 30_001,
+      disposition: 'reconciled',
+      externalId: EXTERNAL_ID,
+    });
   });
 
   it.each([
@@ -238,7 +381,7 @@ describe('Cognitive Review check runs', () => {
     const adapter = new RecordingAdapter([
       checkRunResponse(30_001, 'completed', testCase.conclusion),
     ]);
-    const client = createCognitiveReviewGitHubClient(adapter);
+    const client = clientFor(adapter);
 
     const result = await client.updateCheckRun(testCase.input);
 
@@ -250,6 +393,7 @@ describe('Cognitive Review check runs', () => {
           repo: TARGET.repository,
           check_run_id: 30_001,
           name: 'Cognitive Review',
+          external_id: EXTERNAL_ID,
           details_url: DETAILS_URL,
           status: 'completed',
           conclusion: testCase.conclusion,
@@ -263,7 +407,10 @@ describe('Cognitive Review check runs', () => {
     expect(result).toMatchObject({
       ...TARGET,
       checkRunId: 30_001,
+      appId: APP_ID,
       name: 'Cognitive Review',
+      externalId: EXTERNAL_ID,
+      disposition: 'updated',
       status: 'completed',
       conclusion: testCase.conclusion,
       detailsUrl: DETAILS_URL,
@@ -322,7 +469,7 @@ describe('Cognitive Review check runs', () => {
     },
   ])('rejects an invalid $label before requesting GitHub', async (testCase) => {
     const adapter = new RecordingAdapter([]);
-    const client = createCognitiveReviewGitHubClient(adapter);
+    const client = clientFor(adapter);
 
     const error = await captureProviderError(
       client.createCheckRun(testCase.input),
@@ -341,7 +488,7 @@ describe('Cognitive Review check runs', () => {
 
   it('rejects an invalid check run ID before requesting GitHub', async () => {
     const adapter = new RecordingAdapter([]);
-    const client = createCognitiveReviewGitHubClient(adapter);
+    const client = clientFor(adapter);
     const error = await captureProviderError(
       client.updateCheckRun({
         state: 'cancelled',
@@ -357,7 +504,7 @@ describe('Cognitive Review check runs', () => {
 
   it('requires successful reviewers to meet the configured score', async () => {
     const adapter = new RecordingAdapter([]);
-    const client = createCognitiveReviewGitHubClient(adapter);
+    const client = clientFor(adapter);
     const error = await captureProviderError(
       client.updateCheckRun({
         state: 'success',
@@ -385,13 +532,14 @@ describe('Cognitive Review check runs', () => {
 
   it('rejects a malformed or identity-mismatched provider response', async () => {
     const adapter = new RecordingAdapter([
+      checkRunListResponse(),
       {
         ...checkRunResponse(30_001, 'in_progress', null),
         name: 'Different Check',
         head_sha: 'b'.repeat(40),
       },
     ]);
-    const client = createCognitiveReviewGitHubClient(adapter);
+    const client = clientFor(adapter);
 
     const error = await captureProviderError(
       client.createCheckRun({ target: TARGET, detailsUrl: DETAILS_URL }),

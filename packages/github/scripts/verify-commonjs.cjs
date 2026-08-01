@@ -8,11 +8,16 @@ const github = require('..');
 test('CommonJS consumers can load the outbound GitHub boundary', () => {
   assert.equal(github.COGNITIVE_REVIEW_CHECK_NAME, 'Cognitive Review');
   assert.equal(
+    github.COGNITIVE_REVIEW_CHECK_EXTERNAL_ID_PREFIX,
+    'cognitive-review:v1',
+  );
+  assert.equal(
     github.COGNITIVE_REVIEW_COMMENT_MARKER,
     '<!-- cognitive-review:persistent-comment:v1 -->',
   );
   assert.equal(typeof github.createGitHubAppClientFactory, 'function');
   assert.equal(typeof github.createCognitiveReviewGitHubClient, 'function');
+  assert.equal(typeof github.createCognitiveReviewCheckRunIntent, 'function');
   assert.equal(
     typeof github.renderCognitiveReviewPullRequestComment,
     'function',

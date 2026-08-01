@@ -6,13 +6,17 @@ export {
 } from './errors';
 export { createGitHubAppClientFactory } from './octokit-app';
 export {
+  createCognitiveReviewCheckRunIntent,
   createCognitiveReviewGitHubClient,
   renderCognitiveReviewPullRequestComment,
 } from './outbound-client';
 export {
   COGNITIVE_REVIEW_CHECK_NAME,
+  COGNITIVE_REVIEW_CHECK_EXTERNAL_ID_PREFIX,
   COGNITIVE_REVIEW_COMMENT_MARKER,
   type CognitiveReviewGitHubClient,
+  type CognitiveReviewCheckRunIntent,
+  type CreateCognitiveReviewGitHubClientInput,
   type CreateCognitiveReviewCheckRunInput,
   type GitHubActionRequiredCheckRunInput,
   type GitHubAppAdapter,

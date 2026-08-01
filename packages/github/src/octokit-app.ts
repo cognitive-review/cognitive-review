@@ -1,9 +1,12 @@
+import { createPrivateKey } from 'node:crypto';
+
 import {
   githubAppCredentialsSchema,
   installationIdSchema,
 } from './outbound-schemas';
 import { createCognitiveReviewGitHubClient } from './outbound-client';
 import {
+  GitHubProviderError,
   toGitHubProviderError,
   validationErrorFromZod,
 } from './provider-errors';
@@ -27,6 +30,31 @@ const discardOctokitLog = (message: string, additionalInfo?: object): void => {
   void message;
   void additionalInfo;
 };
+
+function assertValidGitHubAppPrivateKey(privateKey: string): void {
+  try {
+    const key = createPrivateKey({ key: privateKey, format: 'pem' });
+    if (key.asymmetricKeyType !== 'rsa') {
+      throw new Error('GitHub App private keys must use RSA');
+    }
+  } catch {
+    throw new GitHubProviderError({
+      code: 'VALIDATION_FAILED',
+      kind: 'validation',
+      operation: 'create_installation_client',
+      message: 'The GitHub App private key configuration is invalid',
+      retryable: false,
+      status: null,
+      retryAfterSeconds: null,
+      issues: [
+        {
+          path: 'privateKey',
+          message: 'GitHub App private key must be a valid RSA private key',
+        },
+      ],
+    });
+  }
+}
 
 const defaultAppAdapterFactory: GitHubAppAdapterFactory = {
   async create(credentials: GitHubAppCredentials): Promise<GitHubAppAdapter> {
@@ -77,6 +105,8 @@ export function createGitHubAppClientFactory(
     );
   }
 
+  assertValidGitHubAppPrivateKey(credentialsResult.data.privateKey);
+
   const validatedCredentials = Object.freeze({
     appId: credentialsResult.data.appId,
     privateKey: credentialsResult.data.privateKey,
@@ -121,7 +151,10 @@ export function createGitHubAppClientFactory(
           const requestAdapter = await appAdapter.getInstallationRequestAdapter(
             validatedInstallationId,
           );
-          return createCognitiveReviewGitHubClient(requestAdapter);
+          return createCognitiveReviewGitHubClient({
+            appId: validatedCredentials.appId,
+            requestAdapter,
+          });
         })();
         installationClients.set(validatedInstallationId, clientPromise);
       }

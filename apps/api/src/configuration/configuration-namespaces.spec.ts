@@ -44,7 +44,7 @@ describe('configuration namespaces', () => {
       url: 'postgresql://postgres:postgres@localhost:55432/cognitive_review',
     });
     expect(githubConfig()).toEqual({
-      appId: '12345',
+      appId: 12_345,
       clientId: 'Iv1.client-id',
       clientSecret: 'synthetic-github-client-secret',
       privateKey:

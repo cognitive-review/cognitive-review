@@ -12,9 +12,6 @@ import {
 
 export const DEFAULT_OPENROUTER_MODEL = 'anthropic/claude-sonnet-4';
 
-const requiredString = (message: string) =>
-  z.string().refine((value) => value.trim().length > 0, { message });
-
 const requiredSecret = (name: string, minimumLength = 1) =>
   z.preprocess(
     (value) => value ?? '',
@@ -80,6 +77,22 @@ const positiveIntegerEnvironmentVariable = (
     return value;
   }, z.number().int().positive().max(maximumValue).default(defaultValue));
 
+const requiredPositiveSafeIntegerEnvironmentVariable = (name: string) =>
+  z.preprocess(
+    (value) => {
+      if (typeof value === 'string' && /^\d+$/.test(value)) {
+        return Number(value);
+      }
+
+      return value;
+    },
+    z
+      .number({ error: `${name} must be a positive safe integer` })
+      .int()
+      .positive()
+      .max(Number.MAX_SAFE_INTEGER),
+  );
+
 const nodeEnvironmentSchema = z.preprocess(
   (value) =>
     typeof value === 'string' && value.trim().length === 0 ? undefined : value,
@@ -92,10 +105,8 @@ const commonRuntimeEnvironmentShape = {
   DATABASE_URL: databaseUrlSchema,
   APP_URL: appUrlSchema,
   SESSION_SECRET: requiredSecret('SESSION_SECRET', 32),
-  GITHUB_APP_ID: requiredString('GITHUB_APP_ID is required').refine(
-    (value) => /^[1-9]\d*$/.test(value),
-    'GITHUB_APP_ID must be a positive integer',
-  ),
+  GITHUB_APP_ID:
+    requiredPositiveSafeIntegerEnvironmentVariable('GITHUB_APP_ID'),
   GITHUB_CLIENT_ID: requiredSecret('GITHUB_CLIENT_ID'),
   GITHUB_CLIENT_SECRET: requiredSecret('GITHUB_CLIENT_SECRET'),
   GITHUB_PRIVATE_KEY: githubPrivateKeySchema,
@@ -138,7 +149,7 @@ interface CommonRuntimeConfiguration {
   readonly databaseUrl: string;
   readonly appUrl: string;
   readonly sessionSecret: string;
-  readonly githubAppId: string;
+  readonly githubAppId: number;
   readonly githubClientId: string;
   readonly githubClientSecret: string;
   readonly githubPrivateKey: string;

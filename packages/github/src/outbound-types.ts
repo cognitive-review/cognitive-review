@@ -1,8 +1,10 @@
 export const COGNITIVE_REVIEW_CHECK_NAME = 'Cognitive Review';
+export const COGNITIVE_REVIEW_CHECK_EXTERNAL_ID_PREFIX = 'cognitive-review:v1';
 export const COGNITIVE_REVIEW_COMMENT_MARKER =
   '<!-- cognitive-review:persistent-comment:v1 -->';
 
 export type GitHubOutboundRoute =
+  | 'GET /repos/{owner}/{repo}/commits/{ref}/check-runs'
   | 'POST /repos/{owner}/{repo}/check-runs'
   | 'PATCH /repos/{owner}/{repo}/check-runs/{check_run_id}'
   | 'GET /repos/{owner}/{repo}/issues/comments/{comment_id}'
@@ -47,6 +49,16 @@ export interface GitHubPullRequestTarget {
   readonly pullRequestId: number;
   readonly pullRequestNumber: number;
   readonly headSha: string;
+}
+
+export interface CognitiveReviewCheckRunIntent extends GitHubPullRequestTarget {
+  readonly name: typeof COGNITIVE_REVIEW_CHECK_NAME;
+  readonly externalId: string;
+}
+
+export interface CreateCognitiveReviewGitHubClientInput {
+  readonly appId: number;
+  readonly requestAdapter: GitHubRequestAdapter;
 }
 
 export interface CreateCognitiveReviewCheckRunInput {
@@ -103,10 +115,21 @@ export type UpdateCognitiveReviewCheckRunInput =
 
 export interface GitHubCheckRunReference extends GitHubPullRequestTarget {
   readonly checkRunId: number;
+  readonly appId: number;
   readonly name: typeof COGNITIVE_REVIEW_CHECK_NAME;
+  readonly externalId: string;
+  readonly disposition: 'created' | 'reconciled' | 'updated';
   readonly status: 'in_progress' | 'completed';
   readonly conclusion:
-    'action_required' | 'success' | 'failure' | 'cancelled' | null;
+    | 'action_required'
+    | 'cancelled'
+    | 'failure'
+    | 'neutral'
+    | 'success'
+    | 'skipped'
+    | 'stale'
+    | 'timed_out'
+    | null;
   readonly detailsUrl: string;
 }
 
@@ -133,6 +156,8 @@ export interface UpsertCognitiveReviewCommentInput {
 
 export interface GitHubPullRequestCommentReference extends GitHubPullRequestTarget {
   readonly commentId: number;
+  readonly appId: number;
+  readonly issueUrl: string;
   readonly disposition: 'created' | 'updated' | 'recovered';
 }
 

@@ -14,6 +14,7 @@ import { GitHubProviderError } from './provider-errors';
 
 const HEAD_SHA = 'b'.repeat(40);
 const QUIZ_URL = 'https://app.cognitivereview.dev/q/synthetic-quiz';
+const APP_ID = 12_345;
 
 const TARGET = {
   repositoryId: 10_002,
@@ -23,6 +24,8 @@ const TARGET = {
   pullRequestNumber: 84,
   headSha: HEAD_SHA,
 } as const;
+
+const ISSUE_URL = `https://api.github.com/repos/${TARGET.owner}/${TARGET.repository}/issues/${String(TARGET.pullRequestNumber)}`;
 
 const PASSING_REVIEWER: GitHubPullRequestCommentReviewer = {
   githubUserId: 30_001,
@@ -59,6 +62,15 @@ interface RecordedRequest {
 interface StoredComment {
   readonly id: number;
   body: string;
+  readonly issue_url: string;
+  readonly performed_via_github_app: { readonly id: number } | null;
+}
+
+interface InitialComment {
+  readonly id: number;
+  readonly body: string;
+  readonly issue_url?: string;
+  readonly performed_via_github_app?: { readonly id: number } | null;
 }
 
 function notFoundError(): unknown {
@@ -79,9 +91,16 @@ class StatefulCommentAdapter implements GitHubRequestAdapter {
   readonly comments = new Map<number, StoredComment>();
   private nextCommentId = 90_000;
 
-  constructor(initialComments: readonly StoredComment[] = []) {
+  constructor(initialComments: readonly InitialComment[] = []) {
     initialComments.forEach((comment) => {
-      this.comments.set(comment.id, { ...comment });
+      this.comments.set(comment.id, {
+        ...comment,
+        issue_url: comment.issue_url ?? ISSUE_URL,
+        performed_via_github_app:
+          comment.performed_via_github_app === undefined
+            ? { id: APP_ID }
+            : comment.performed_via_github_app,
+      });
     });
   }
 
@@ -126,7 +145,12 @@ class StatefulCommentAdapter implements GitHubRequestAdapter {
       if (typeof body !== 'string') {
         throw new Error('Synthetic adapter expected a comment body');
       }
-      const comment = { id: this.nextCommentId, body };
+      const comment = {
+        id: this.nextCommentId,
+        body,
+        issue_url: ISSUE_URL,
+        performed_via_github_app: { id: APP_ID },
+      };
       this.nextCommentId += 1;
       this.comments.set(comment.id, comment);
       return { data: { ...comment } };
@@ -141,13 +165,24 @@ class StatefulCommentAdapter implements GitHubRequestAdapter {
       if (!this.comments.has(commentId)) {
         throw notFoundError();
       }
-      const comment = { id: commentId, body };
+      const existing = this.comments.get(commentId);
+      if (existing === undefined) {
+        throw notFoundError();
+      }
+      const comment = { ...existing, body };
       this.comments.set(commentId, comment);
       return { data: { ...comment } };
     }
 
     throw new Error(`Unexpected synthetic route: ${route}`);
   }
+}
+
+function clientFor(adapter: GitHubRequestAdapter) {
+  return createCognitiveReviewGitHubClient({
+    appId: APP_ID,
+    requestAdapter: adapter,
+  });
 }
 
 async function captureProviderError(
@@ -221,7 +256,7 @@ describe('Cognitive Review persistent pull request comment', () => {
     const adapter = new StatefulCommentAdapter([
       { id: 70_001, body: existingBody },
     ]);
-    const client = createCognitiveReviewGitHubClient(adapter);
+    const client = clientFor(adapter);
 
     const result = await client.upsertPullRequestComment({
       ...COMMENT_INPUT,
@@ -235,6 +270,8 @@ describe('Cognitive Review persistent pull request comment', () => {
     expect(result).toEqual({
       ...TARGET,
       commentId: 70_001,
+      appId: APP_ID,
+      issueUrl: ISSUE_URL,
       disposition: 'updated',
     });
     expect(adapter.requests).toEqual([
@@ -266,7 +303,7 @@ describe('Cognitive Review persistent pull request comment', () => {
         body: `${COGNITIVE_REVIEW_COMMENT_MARKER}\nrecover me`,
       },
     ]);
-    const client = createCognitiveReviewGitHubClient(adapter);
+    const client = clientFor(adapter);
 
     const result = await client.upsertPullRequestComment({
       ...COMMENT_INPUT,
@@ -296,7 +333,7 @@ describe('Cognitive Review persistent pull request comment', () => {
         body: `${COGNITIVE_REVIEW_COMMENT_MARKER}\nrecover me`,
       },
     ]);
-    const client = createCognitiveReviewGitHubClient(adapter);
+    const client = clientFor(adapter);
 
     const result = await client.upsertPullRequestComment({
       ...COMMENT_INPUT,
@@ -310,9 +347,63 @@ describe('Cognitive Review persistent pull request comment', () => {
     expect(adapter.comments.get(70_003)?.body).toBe(unrelatedBody);
   });
 
+  it.each([
+    {
+      label: 'forged marker without App attribution',
+      comment: {
+        id: 70_010,
+        body: `${COGNITIVE_REVIEW_COMMENT_MARKER}\nforged by a user`,
+        performed_via_github_app: null,
+      },
+    },
+    {
+      label: 'marked comment on another pull request',
+      comment: {
+        id: 70_011,
+        body: `${COGNITIVE_REVIEW_COMMENT_MARKER}\nwrong pull request`,
+        issue_url:
+          'https://api.github.com/repos/example-org/synthetic-repository/issues/85',
+      },
+    },
+    {
+      label: 'marked comment from another GitHub App',
+      comment: {
+        id: 70_012,
+        body: `${COGNITIVE_REVIEW_COMMENT_MARKER}\nwrong App`,
+        performed_via_github_app: { id: APP_ID + 1 },
+      },
+    },
+  ] satisfies readonly {
+    readonly label: string;
+    readonly comment: InitialComment;
+  }[])('does not adopt a $label', async ({ comment }) => {
+    const adapter = new StatefulCommentAdapter([comment]);
+    const originalBody = comment.body;
+
+    const result = await clientFor(adapter).upsertPullRequestComment({
+      ...COMMENT_INPUT,
+      storedCommentId: comment.id,
+    });
+
+    expect(result).toMatchObject({
+      commentId: 90_000,
+      disposition: 'created',
+      appId: APP_ID,
+      issueUrl: ISSUE_URL,
+    });
+    expect(adapter.comments.get(comment.id)?.body).toBe(originalBody);
+    expect(
+      adapter.requests.filter(
+        (request) =>
+          request.route ===
+          'PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}',
+      ),
+    ).toHaveLength(0);
+  });
+
   it('creates the persistent comment only after marker lookup finds none', async () => {
     const adapter = new StatefulCommentAdapter();
-    const client = createCognitiveReviewGitHubClient(adapter);
+    const client = clientFor(adapter);
 
     const result = await client.upsertPullRequestComment(COMMENT_INPUT);
 
@@ -343,7 +434,7 @@ describe('Cognitive Review persistent pull request comment', () => {
       body: `${COGNITIVE_REVIEW_COMMENT_MARKER}\nexisting`,
     });
     const adapter = new StatefulCommentAdapter(comments);
-    const client = createCognitiveReviewGitHubClient(adapter);
+    const client = clientFor(adapter);
 
     const result = await client.upsertPullRequestComment(COMMENT_INPUT);
 
@@ -360,7 +451,7 @@ describe('Cognitive Review persistent pull request comment', () => {
 
   it('does not duplicate a comment across repeated recovery without a stored ID', async () => {
     const adapter = new StatefulCommentAdapter();
-    const client = createCognitiveReviewGitHubClient(adapter);
+    const client = clientFor(adapter);
 
     const first = await client.upsertPullRequestComment(COMMENT_INPUT);
     const second = await client.upsertPullRequestComment(COMMENT_INPUT);
@@ -377,7 +468,7 @@ describe('Cognitive Review persistent pull request comment', () => {
 
   it('serializes concurrent upserts to avoid creating duplicate comments', async () => {
     const adapter = new StatefulCommentAdapter();
-    const client = createCognitiveReviewGitHubClient(adapter);
+    const client = clientFor(adapter);
 
     const [first, second] = await Promise.all([
       client.upsertPullRequestComment(COMMENT_INPUT),
@@ -453,7 +544,7 @@ describe('Cognitive Review persistent pull request comment', () => {
     'rejects $label before rendering or requesting GitHub',
     async (testCase) => {
       const adapter = new StatefulCommentAdapter();
-      const client = createCognitiveReviewGitHubClient(adapter);
+      const client = clientFor(adapter);
 
       const error = await captureProviderError(
         client.upsertPullRequestComment(testCase.input),
@@ -473,7 +564,7 @@ describe('Cognitive Review persistent pull request comment', () => {
 
   it('rejects undeclared content so answers and secrets cannot enter the comment', async () => {
     const adapter = new StatefulCommentAdapter();
-    const client = createCognitiveReviewGitHubClient(adapter);
+    const client = clientFor(adapter);
     const inputWithForbiddenContent = {
       ...COMMENT_INPUT,
       answers: ['synthetic-correct-answer'],

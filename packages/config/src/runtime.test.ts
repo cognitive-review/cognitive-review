@@ -36,7 +36,7 @@ describe('runtime environment configuration', () => {
         'postgresql://postgres:postgres@localhost:5432/cognitive_review',
       appUrl: 'http://localhost:3000',
       sessionSecret: 'session-secret-that-is-at-least-32-characters',
-      githubAppId: '12345',
+      githubAppId: 12_345,
       githubClientId: 'Iv1.client-id',
       githubClientSecret: 'github-client-secret',
       githubPrivateKey:
@@ -187,6 +187,8 @@ describe('runtime environment configuration', () => {
     ['APP_URL', 'ftp://example.com'],
     ['APP_URL', 'not a URL'],
     ['GITHUB_APP_ID', 'not-a-number'],
+    ['GITHUB_APP_ID', '0'],
+    ['GITHUB_APP_ID', '9007199254740992'],
     ['DEPLOYMENT_MODE', 'preview'],
     ['NODE_ENV', 'preview'],
     ['PORT', '0'],
