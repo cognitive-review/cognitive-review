@@ -144,6 +144,38 @@ describe('MVP database schema', () => {
       'pull_request_number',
       'head_sha',
     ]);
+    const backgroundJobConfig = getTableConfig(backgroundJobs);
+    expect(backgroundJobConfig.columns.map((column) => column.name)).toEqual(
+      expect.arrayContaining([
+        'lease_expires_at',
+        'claim_generation',
+        'last_error_code',
+      ]),
+    );
+    expect(
+      backgroundJobConfig.indexes.map((index) => index.config.name),
+    ).toContain('background_jobs_dispatch_poll_idx');
+    expect(
+      backgroundJobConfig.foreignKeys.map((foreignKey) => foreignKey.getName()),
+    ).toContain('background_jobs_quiz_context_fk');
+    expect(backgroundJobConfig.checks.map((check) => check.name)).toEqual(
+      expect.arrayContaining([
+        'background_jobs_lease_pair',
+        'background_jobs_claim_generation_nonnegative',
+        'background_jobs_last_error_code_safe',
+        'background_jobs_last_error_empty',
+        'background_jobs_running_lease',
+        'background_jobs_completion_state',
+        'background_jobs_exhausted_terminal',
+        'background_jobs_completed_has_quiz',
+      ]),
+    );
+    expect(uniqueColumnSets(quizzes)).toContainEqual([
+      'id',
+      'repository_id',
+      'pull_request_number',
+      'head_sha',
+    ]);
   });
 
   it('stores one encrypted OpenRouter credential per installation', () => {

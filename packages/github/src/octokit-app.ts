@@ -12,12 +12,12 @@ import {
   validationErrorFromZod,
 } from './provider-errors';
 import type {
-  CognitiveReviewGitHubClient,
+  CognitiveReviewGitHubInstallationClient,
+  CognitiveReviewGitHubInstallationClientFactory,
   GitHubAppAdapter,
   GitHubAppAdapterFactory,
   GitHubAppClientFactoryDependencies,
   GitHubAppCredentials,
-  GitHubInstallationClientFactory,
   GitHubRequestAdapter,
 } from './outbound-types';
 
@@ -148,7 +148,7 @@ const defaultAppAdapterFactory: GitHubAppAdapterFactory = {
 export function createGitHubAppClientFactory(
   credentials: GitHubAppCredentials,
   dependencies: GitHubAppClientFactoryDependencies = {},
-): GitHubInstallationClientFactory {
+): CognitiveReviewGitHubInstallationClientFactory {
   const credentialsResult = githubAppCredentialsSchema.safeParse(credentials);
   if (!credentialsResult.success) {
     throw validationErrorFromZod(
@@ -179,7 +179,7 @@ export function createGitHubAppClientFactory(
   let appAdapterPromise: Promise<GitHubAppAdapter> | undefined;
   const installationClients = new Map<
     number,
-    Promise<CognitiveReviewGitHubClient>
+    Promise<CognitiveReviewGitHubInstallationClient>
   >();
 
   const loadAppAdapter = async (): Promise<GitHubAppAdapter> => {

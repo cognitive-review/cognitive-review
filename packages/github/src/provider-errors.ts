@@ -16,6 +16,10 @@ export type GitHubProviderErrorCode =
 
 export type GitHubProviderOperation =
   | 'create_installation_client'
+  | 'get_pull_request_diff'
+  | 'list_pull_request_files'
+  | 'load_repository_file'
+  | 'load_repository_configuration'
   | 'reconcile_check_run'
   | 'create_check_run'
   | 'update_check_run'

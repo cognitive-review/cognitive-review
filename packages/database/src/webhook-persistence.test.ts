@@ -35,6 +35,7 @@ const FIRST_HEAD_SHA = 'a'.repeat(40);
 const SECOND_HEAD_SHA = 'b'.repeat(40);
 const BASE_SHA = 'c'.repeat(40);
 const EARLIER_HEAD_SHA = 'd'.repeat(40);
+const SECOND_BASE_SHA = 'e'.repeat(40);
 const INSTALLED_AT = new Date('2026-07-01T09:00:00.000Z');
 const OPENED_GITHUB_UPDATED_AT = new Date('2026-08-01T09:45:00.000Z');
 
@@ -1186,6 +1187,101 @@ describe('pull request webhook transaction', () => {
     });
   });
 
+  it('reactivates an exact completed quiz when the head recurs A to B to A', async () => {
+    const opened = await persistPullRequestEvent(
+      'delivery-recurrence-opened-a',
+      'opened',
+    );
+    if (opened.job.kind !== 'scheduled') {
+      throw new Error('Expected head A generation to be scheduled');
+    }
+    const [quizA] = await database
+      .insert(quizzes)
+      .values({
+        repositoryId: opened.repository.id,
+        pullRequestNumber: opened.pullRequest.number,
+        baseSha: BASE_SHA,
+        headSha: FIRST_HEAD_SHA,
+        status: 'READY',
+        passingScore: 80,
+        questionCount: 5,
+        model: 'synthetic/model',
+        readyAt: currentTime,
+      })
+      .returning();
+    if (quizA === undefined) {
+      throw new Error('Expected the reusable head A quiz');
+    }
+    await database
+      .update(backgroundJobs)
+      .set({
+        status: 'COMPLETED',
+        quizId: quizA.id,
+        completedAt: currentTime,
+      })
+      .where(eq(backgroundJobs.id, opened.job.job.id));
+
+    currentTime = new Date('2026-08-01T10:02:00.000Z');
+    const headB = await persistPullRequestEvent(
+      'delivery-recurrence-sync-b',
+      'synchronize',
+      pullRequest({
+        headSha: SECOND_HEAD_SHA,
+        previousHeadSha: FIRST_HEAD_SHA,
+        githubUpdatedAt: new Date('2026-08-01T09:50:00.000Z'),
+      }),
+    );
+    expect(headB.job).toMatchObject({
+      kind: 'scheduled',
+      disposition: 'created',
+    });
+    expect(
+      await database
+        .select()
+        .from(backgroundJobs)
+        .where(eq(backgroundJobs.id, opened.job.job.id)),
+    ).toEqual([
+      expect.objectContaining({
+        status: 'SUPERSEDED',
+        quizId: quizA.id,
+      }),
+    ]);
+
+    currentTime = new Date('2026-08-01T10:04:00.000Z');
+    const returnedToA = await persistPullRequestEvent(
+      'delivery-recurrence-sync-a',
+      'synchronize',
+      pullRequest({
+        baseSha: SECOND_BASE_SHA,
+        headSha: FIRST_HEAD_SHA,
+        previousHeadSha: SECOND_HEAD_SHA,
+        githubUpdatedAt: new Date('2026-08-01T09:55:00.000Z'),
+      }),
+    );
+
+    expect(returnedToA.job).toMatchObject({
+      kind: 'scheduled',
+      disposition: 'reactivated',
+      job: {
+        id: opened.job.job.id,
+        status: 'PENDING',
+        quizId: quizA.id,
+        attemptCount: 0,
+        completedAt: null,
+        payload: { baseSha: SECOND_BASE_SHA },
+      },
+    });
+    const [restoredQuiz] = await database
+      .select()
+      .from(quizzes)
+      .where(eq(quizzes.id, quizA.id));
+    expect(restoredQuiz).toMatchObject({
+      baseSha: BASE_SHA,
+      status: 'READY',
+      supersededAt: null,
+    });
+  });
+
   it('keeps head B current when delayed synchronize deliveries describe older transitions', async () => {
     await persistPullRequestEvent('delivery-order-opened-a', 'opened');
     const synchronizedToB = await persistPullRequestEvent(
@@ -1339,8 +1435,11 @@ describe('pull request webhook transaction', () => {
       .update(backgroundJobs)
       .set({
         status: 'RUNNING',
+        attemptCount: 1,
         lockedAt: currentTime,
         lockedBy: 'synthetic-worker',
+        leaseExpiresAt: new Date(currentTime.getTime() + 60_000),
+        claimGeneration: 1,
         startedAt: currentTime,
       })
       .where(eq(backgroundJobs.id, opened.job.job.id));

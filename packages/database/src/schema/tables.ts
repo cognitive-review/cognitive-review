@@ -221,6 +221,12 @@ export const quizzes = pgTable(
       table.headSha,
     ),
     unique('quizzes_id_head_sha_unique').on(table.id, table.headSha),
+    unique('quizzes_id_job_context_unique').on(
+      table.id,
+      table.repositoryId,
+      table.pullRequestNumber,
+      table.headSha,
+    ),
     foreignKey({
       name: 'quizzes_pull_request_fk',
       columns: [table.repositoryId, table.pullRequestNumber],
@@ -648,9 +654,12 @@ export const backgroundJobs = pgTable(
     availableAt: timestampColumn('available_at').defaultNow().notNull(),
     lockedAt: timestampColumn('locked_at'),
     lockedBy: varchar('locked_by', { length: 255 }),
+    leaseExpiresAt: timestampColumn('lease_expires_at'),
+    claimGeneration: integer('claim_generation').default(0).notNull(),
     startedAt: timestampColumn('started_at'),
     completedAt: timestampColumn('completed_at'),
     lastError: text('last_error'),
+    lastErrorCode: varchar('last_error_code', { length: 64 }),
     supersededByJobId: uuid('superseded_by_job_id'),
     createdAt: timestampColumn('created_at').defaultNow().notNull(),
     updatedAt: timestampColumn('updated_at').defaultNow().notNull(),
@@ -668,6 +677,21 @@ export const backgroundJobs = pgTable(
       foreignColumns: [pullRequests.repositoryId, pullRequests.number],
     }).onDelete('cascade'),
     foreignKey({
+      name: 'background_jobs_quiz_context_fk',
+      columns: [
+        table.quizId,
+        table.repositoryId,
+        table.pullRequestNumber,
+        table.headSha,
+      ],
+      foreignColumns: [
+        quizzes.id,
+        quizzes.repositoryId,
+        quizzes.pullRequestNumber,
+        quizzes.headSha,
+      ],
+    }),
+    foreignKey({
       name: 'background_jobs_superseded_by_fk',
       columns: [table.supersededByJobId],
       foreignColumns: [table.id],
@@ -675,6 +699,13 @@ export const backgroundJobs = pgTable(
     index('background_jobs_poll_idx')
       .on(table.status, table.availableAt, table.createdAt)
       .where(sql`${table.status} in ('PENDING', 'FAILED')`),
+    index('background_jobs_dispatch_poll_idx')
+      .on(table.availableAt, table.leaseExpiresAt, table.createdAt)
+      .where(
+        sql`${table.type} = 'GENERATE_QUIZ'
+          and ${table.status} in ('PENDING', 'RUNNING', 'FAILED')
+          and ${table.completedAt} is null`,
+      ),
     index('background_jobs_pull_request_idx').on(
       table.repositoryId,
       table.pullRequestNumber,
@@ -695,6 +726,43 @@ export const backgroundJobs = pgTable(
     check(
       'background_jobs_lock_pair',
       sql`(${table.lockedAt} is null) = (${table.lockedBy} is null)`,
+    ),
+    check(
+      'background_jobs_lease_pair',
+      sql`(${table.lockedBy} is null) = (${table.leaseExpiresAt} is null)`,
+    ),
+    check(
+      'background_jobs_claim_generation_nonnegative',
+      sql`${table.claimGeneration} >= 0`,
+    ),
+    check(
+      'background_jobs_last_error_code_safe',
+      sql`${table.lastErrorCode} is null or ${table.lastErrorCode} ~ '^[A-Z][A-Z0-9_]{0,63}$'`,
+    ),
+    check('background_jobs_last_error_empty', sql`${table.lastError} is null`),
+    check(
+      'background_jobs_running_lease',
+      sql`(${table.status} = 'RUNNING') = (${table.leaseExpiresAt} is not null)`,
+    ),
+    check(
+      'background_jobs_completion_state',
+      sql`(
+        ${table.status} in ('PENDING', 'RUNNING')
+        and ${table.completedAt} is null
+      ) or (
+        ${table.status} in ('COMPLETED', 'SUPERSEDED')
+        and ${table.completedAt} is not null
+      ) or ${table.status} = 'FAILED'`,
+    ),
+    check(
+      'background_jobs_exhausted_terminal',
+      sql`${table.attemptCount} < ${table.maxAttempts}
+        or ${table.status} = 'RUNNING'
+        or ${table.completedAt} is not null`,
+    ),
+    check(
+      'background_jobs_completed_has_quiz',
+      sql`${table.status} <> 'COMPLETED' or ${table.quizId} is not null`,
     ),
   ],
 );

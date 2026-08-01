@@ -2,14 +2,33 @@
   "name": "@cognitive-review/repository-analysis",
   "version": "0.0.0",
   "private": true,
-  "type": "module",
-  "exports": "./src/index.ts",
+  "type": "commonjs",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "require": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
   "scripts": {
-    "build": "tsc --noEmit",
-    "test": "echo 'No tests yet'",
-    "typecheck": "tsc --noEmit"
+    "prebuild": "pnpm --filter @cognitive-review/config build",
+    "build": "tsc --project tsconfig.build.json",
+    "test": "vitest run && pnpm run verify:commonjs",
+    "typecheck": "tsc --noEmit",
+    "verify:commonjs": "pnpm run build && node --test ./scripts/verify-commonjs.cjs"
+  },
+  "dependencies": {
+    "@cognitive-review/config": "workspace:*",
+    "zod": "^4.4.3"
   },
   "devDependencies": {
-    "typescript": "^5.9.2"
+    "@types/node": "^24.13.3",
+    "typescript": "^5.9.2",
+    "vitest": "^3.2.7"
   }
 }

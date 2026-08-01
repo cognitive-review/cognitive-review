@@ -12,6 +12,38 @@ const headShaSchema = z
   .string()
   .regex(/^[0-9a-f]{40}$/, 'head SHA must be a full 40-character SHA');
 
+function containsControlCharacter(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const codeUnit = value.charCodeAt(index);
+    if (codeUnit <= 31 || codeUnit === 127) return true;
+  }
+  return false;
+}
+
+const repositoryPathSchema = z
+  .string()
+  .min(1)
+  .max(4_096)
+  .superRefine((value, context) => {
+    if (
+      value.startsWith('/') ||
+      value.endsWith('/') ||
+      value.includes('\\') ||
+      containsControlCharacter(value) ||
+      value
+        .split('/')
+        .some(
+          (component) =>
+            component === '' || component === '.' || component === '..',
+        )
+    ) {
+      context.addIssue({
+        code: 'custom',
+        message: 'repository path must be a safe relative Git path',
+      });
+    }
+  });
+
 const repositoryNameSchema = z
   .string()
   .min(1)
@@ -90,6 +122,117 @@ export const pullRequestTargetSchema = z.strictObject({
   pullRequestId: githubIdSchema,
   pullRequestNumber: pullRequestNumberSchema,
   headSha: headShaSchema,
+});
+
+export const pullRequestAnalysisTargetSchema = pullRequestTargetSchema.extend({
+  baseSha: headShaSchema,
+});
+
+const boundedByteCountSchema = z
+  .number()
+  .int()
+  .positive()
+  .max(100 * 1_024 * 1_024);
+
+export const getPullRequestDiffInputSchema = z.strictObject({
+  target: pullRequestAnalysisTargetSchema,
+  maxBytes: boundedByteCountSchema,
+});
+
+export const listPullRequestFilesInputSchema = z.strictObject({
+  target: pullRequestAnalysisTargetSchema,
+  maxFiles: z.number().int().positive().max(3_000),
+  maxPatchBytes: boundedByteCountSchema,
+});
+
+export const loadRepositoryFileInputSchema = z.strictObject({
+  target: pullRequestTargetSchema,
+  path: repositoryPathSchema,
+  maxBytes: boundedByteCountSchema,
+  status: z
+    .enum([
+      'added',
+      'changed',
+      'copied',
+      'modified',
+      'removed',
+      'renamed',
+      'unchanged',
+    ])
+    .optional(),
+});
+
+export const loadCognitiveReviewConfigurationInputSchema = z.strictObject({
+  target: pullRequestTargetSchema,
+  maxBytes: boundedByteCountSchema,
+});
+
+export const repositoryContentResponseSchema = z.object({
+  type: z.string().min(1),
+  path: repositoryPathSchema,
+  sha: z.string().optional(),
+  size: z.number().int().nonnegative().optional(),
+  encoding: z.string().nullable().optional(),
+  content: z.string().nullable().optional(),
+  target: z.string().optional(),
+  submodule_git_url: z.string().nullable().optional(),
+});
+
+export const pullRequestFileResponseSchema = z
+  .object({
+    sha: headShaSchema.nullable(),
+    filename: repositoryPathSchema,
+    status: z.enum([
+      'added',
+      'changed',
+      'copied',
+      'modified',
+      'removed',
+      'renamed',
+      'unchanged',
+    ]),
+    additions: z.number().int().nonnegative(),
+    deletions: z.number().int().nonnegative(),
+    changes: z.number().int().nonnegative(),
+    previous_filename: repositoryPathSchema.optional(),
+    patch: z.string().optional(),
+  })
+  .superRefine((file, context) => {
+    if (file.changes !== file.additions + file.deletions) {
+      context.addIssue({
+        code: 'custom',
+        path: ['changes'],
+        message: 'changes must equal additions plus deletions',
+      });
+    }
+    if (
+      (file.status === 'renamed') !==
+      (file.previous_filename !== undefined)
+    ) {
+      context.addIssue({
+        code: 'custom',
+        path: ['previous_filename'],
+        message: 'previous filename must be present only for renamed files',
+      });
+    }
+  });
+
+export const pullRequestFilesResponseSchema = z.array(
+  pullRequestFileResponseSchema,
+);
+
+export const pullRequestIdentityResponseSchema = z.object({
+  id: githubIdSchema,
+  title: z.string().max(10_000),
+  body: z.string().max(1_000_000).nullable(),
+  state: z.enum(['open', 'closed']),
+  merged: z.boolean(),
+  head: z.object({ sha: headShaSchema }),
+  base: z.object({ sha: headShaSchema }),
+});
+
+export const repositoryIdentityResponseSchema = z.object({
+  id: githubIdSchema,
 });
 
 export const createCheckRunInputSchema = z.strictObject({

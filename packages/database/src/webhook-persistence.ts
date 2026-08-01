@@ -58,6 +58,10 @@ type WebhookDatabase<TQueryResult extends PgQueryResultHKT> = PgDatabase<
 >;
 
 const ACTIVE_JOB_STATUSES = ['PENDING', 'RUNNING', 'FAILED'] as const;
+const HEAD_CHANGE_SUPERSEDED_JOB_STATUSES = [
+  ...ACTIVE_JOB_STATUSES,
+  'COMPLETED',
+] as const;
 const SUPERSEDED_QUIZ_STATUSES = [
   'PENDING',
   'GENERATING',
@@ -1411,6 +1415,32 @@ async function scheduleGenerateQuizJob<TQueryResult extends PgQueryResultHKT>(
     disposition = 'already_exists';
 
     if (job.status === 'SUPERSEDED') {
+      if (job.quizId !== null) {
+        const [reactivatedQuiz] = await database
+          .update(quizzes)
+          .set({
+            status: 'READY',
+            supersededAt: null,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(quizzes.id, job.quizId),
+              eq(quizzes.repositoryId, pullRequest.repositoryId),
+              eq(quizzes.pullRequestNumber, pullRequest.number),
+              eq(quizzes.headSha, pullRequest.headSha),
+              eq(quizzes.status, 'SUPERSEDED'),
+            ),
+          )
+          .returning({ id: quizzes.id });
+        if (reactivatedQuiz === undefined) {
+          throw new WebhookPersistenceError(
+            'PERSISTENCE_CONFLICT',
+            'A superseded completed job must retain its exact reusable quiz',
+          );
+        }
+      }
+
       const [reactivatedJob] = await database
         .update(backgroundJobs)
         .set({
@@ -1421,9 +1451,11 @@ async function scheduleGenerateQuizJob<TQueryResult extends PgQueryResultHKT>(
           availableAt: now,
           lockedAt: null,
           lockedBy: null,
+          leaseExpiresAt: null,
           startedAt: null,
           completedAt: null,
           lastError: null,
+          lastErrorCode: null,
           supersededByJobId: null,
           updatedAt: now,
         })
@@ -1458,7 +1490,10 @@ async function scheduleGenerateQuizJob<TQueryResult extends PgQueryResultHKT>(
       status: 'SUPERSEDED',
       lockedAt: null,
       lockedBy: null,
-      completedAt: now,
+      leaseExpiresAt: null,
+      completedAt: sql`coalesce(${backgroundJobs.completedAt}, ${now})`,
+      lastError: null,
+      lastErrorCode: 'JOB_SUPERSEDED',
       supersededByJobId: job.id,
       updatedAt: now,
     })
@@ -1467,7 +1502,7 @@ async function scheduleGenerateQuizJob<TQueryResult extends PgQueryResultHKT>(
         eq(backgroundJobs.repositoryId, pullRequest.repositoryId),
         eq(backgroundJobs.pullRequestNumber, pullRequest.number),
         ne(backgroundJobs.headSha, pullRequest.headSha),
-        inArray(backgroundJobs.status, ACTIVE_JOB_STATUSES),
+        inArray(backgroundJobs.status, HEAD_CHANGE_SUPERSEDED_JOB_STATUSES),
       ),
     )
     .returning();
@@ -1511,7 +1546,10 @@ async function supersedeJobsForClosedPullRequest<
       status: 'SUPERSEDED',
       lockedAt: null,
       lockedBy: null,
+      leaseExpiresAt: null,
       completedAt: now,
+      lastError: null,
+      lastErrorCode: 'JOB_SUPERSEDED',
       supersededByJobId: null,
       updatedAt: now,
     })

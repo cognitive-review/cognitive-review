@@ -5,6 +5,7 @@ import { ApplicationConfigurationModule } from './configuration/application-conf
 import { DatabaseModule } from './database/database.module';
 import { GithubCheckRunsModule } from './github-check-runs/github-check-runs.module';
 import { GithubWebhooksModule } from './github-webhooks/github-webhooks.module';
+import { QuizGenerationModule } from './quiz-generation/quiz-generation.module';
 
 @Module({
   imports: [
@@ -12,6 +13,7 @@ import { GithubWebhooksModule } from './github-webhooks/github-webhooks.module';
     DatabaseModule,
     GithubCheckRunsModule,
     GithubWebhooksModule,
+    QuizGenerationModule,
   ],
   controllers: [AppController],
   providers: [AppService],

@@ -26,6 +26,7 @@ test('CommonJS consumers can load the root and schema package exports', () => {
     typeof database.createGithubCheckRunIntentPersistence,
     'function',
   );
+  assert.equal(typeof database.createGenerateQuizJobPersistence, 'function');
   assert.equal(typeof database.parseDatabaseUrl, 'function');
   assert.equal(database.users, schema.users);
   assert.equal(database.backgroundJobs, schema.backgroundJobs);

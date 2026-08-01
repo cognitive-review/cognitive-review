@@ -23,11 +23,18 @@ import {
   COGNITIVE_REVIEW_CHECK_NAME,
   COGNITIVE_REVIEW_CHECK_EXTERNAL_ID_PREFIX,
   COGNITIVE_REVIEW_COMMENT_MARKER,
-  type CognitiveReviewGitHubClient,
+  type CognitiveReviewGitHubInstallationClient,
   type CognitiveReviewCheckRunIntent,
   type CreateCognitiveReviewGitHubClientInput,
   type CreateCognitiveReviewCheckRunInput,
   type GitHubCheckRunReference,
+  type GetGitHubPullRequestDiffInput,
+  type GetGitHubPullRequestDiffOutcome,
+  type ListGitHubPullRequestFilesInput,
+  type ListGitHubPullRequestFilesOutcome,
+  type LoadCognitiveReviewConfigurationInput,
+  type LoadGitHubRepositoryFileInput,
+  type LoadGitHubRepositoryFileOutcome,
   type GitHubOutboundRoute,
   type GitHubPullRequestCommentReference,
   type GitHubPullRequestTarget,
@@ -35,6 +42,10 @@ import {
   type UpdateCognitiveReviewCheckRunInput,
   type UpsertCognitiveReviewCommentInput,
 } from './outbound-types';
+import {
+  createGitHubRepositoryReadBoundary,
+  type GitHubRepositoryReadBoundary,
+} from './repository-read';
 
 const COMMENT_PAGE_SIZE = 100;
 const MAX_COMMENT_PAGES = 100;
@@ -321,14 +332,41 @@ function commentReferenceFor(
   });
 }
 
-class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
+class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubInstallationClient {
   private readonly checkRunLocks = new Map<string, Promise<void>>();
   private readonly commentLocks = new Map<string, Promise<void>>();
+  private readonly repositoryRead: GitHubRepositoryReadBoundary;
 
   constructor(
     private readonly appId: number,
     private readonly requestAdapter: GitHubRequestAdapter,
-  ) {}
+  ) {
+    this.repositoryRead = createGitHubRepositoryReadBoundary(requestAdapter);
+  }
+
+  async getPullRequestDiff(
+    input: GetGitHubPullRequestDiffInput,
+  ): Promise<GetGitHubPullRequestDiffOutcome> {
+    return this.repositoryRead.getPullRequestDiff(input);
+  }
+
+  async listPullRequestFiles(
+    input: ListGitHubPullRequestFilesInput,
+  ): Promise<ListGitHubPullRequestFilesOutcome> {
+    return this.repositoryRead.listPullRequestFiles(input);
+  }
+
+  async loadCognitiveReviewConfiguration(
+    input: LoadCognitiveReviewConfigurationInput,
+  ): Promise<LoadGitHubRepositoryFileOutcome> {
+    return this.repositoryRead.loadCognitiveReviewConfiguration(input);
+  }
+
+  async loadRepositoryFile(
+    input: LoadGitHubRepositoryFileInput,
+  ): Promise<LoadGitHubRepositoryFileOutcome> {
+    return this.repositoryRead.loadRepositoryFile(input);
+  }
 
   async createCheckRun(
     input: CreateCognitiveReviewCheckRunInput,
@@ -935,7 +973,7 @@ class CognitiveReviewGitHubClientImpl implements CognitiveReviewGitHubClient {
 
 export function createCognitiveReviewGitHubClient(
   input: CreateCognitiveReviewGitHubClientInput,
-): CognitiveReviewGitHubClient {
+): CognitiveReviewGitHubInstallationClient {
   const appIdResult = installationIdSchema.safeParse(input.appId);
   if (!appIdResult.success) {
     throw validationErrorFromZod(

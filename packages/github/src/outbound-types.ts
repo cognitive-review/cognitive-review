@@ -2,15 +2,20 @@ export const COGNITIVE_REVIEW_CHECK_NAME = 'Cognitive Review';
 export const COGNITIVE_REVIEW_CHECK_EXTERNAL_ID_PREFIX = 'cognitive-review:v1';
 export const COGNITIVE_REVIEW_COMMENT_MARKER =
   '<!-- cognitive-review:persistent-comment:v1 -->';
+export const COGNITIVE_REVIEW_CONFIG_PATH = '.cognitive-review.yml';
 
 export type GitHubOutboundRoute =
+  | 'GET /repos/{owner}/{repo}'
   | 'GET /repos/{owner}/{repo}/commits/{ref}/check-runs'
   | 'POST /repos/{owner}/{repo}/check-runs'
   | 'PATCH /repos/{owner}/{repo}/check-runs/{check_run_id}'
   | 'GET /repos/{owner}/{repo}/issues/comments/{comment_id}'
   | 'GET /repos/{owner}/{repo}/issues/{issue_number}/comments'
   | 'POST /repos/{owner}/{repo}/issues/{issue_number}/comments'
-  | 'PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}';
+  | 'PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}'
+  | 'GET /repos/{owner}/{repo}/contents/{path}'
+  | 'GET /repos/{owner}/{repo}/pulls/{pull_number}'
+  | 'GET /repos/{owner}/{repo}/pulls/{pull_number}/files';
 
 export interface GitHubRequestResponse {
   readonly data: unknown;
@@ -51,6 +56,159 @@ export interface GitHubPullRequestTarget {
   readonly pullRequestNumber: number;
   readonly headSha: string;
 }
+
+export interface GitHubPullRequestAnalysisTarget extends GitHubPullRequestTarget {
+  readonly baseSha: string;
+}
+
+export interface GitHubStalePullRequestTargetOutcome {
+  readonly kind: 'stale_target';
+  readonly actual: {
+    readonly baseSha: string;
+    readonly headSha: string;
+    readonly pullRequestId: number;
+  };
+  readonly expected: {
+    readonly baseSha: string;
+    readonly headSha: string;
+    readonly pullRequestId: number;
+  };
+}
+
+export interface GitHubInactivePullRequestTargetOutcome {
+  readonly kind: 'inactive_target';
+  readonly merged: boolean;
+  readonly state: 'closed';
+}
+
+export interface GitHubPullRequestMetadata {
+  readonly title: string;
+  readonly body: string | null;
+}
+
+export type GitHubPullRequestGuardOutcome =
+  GitHubStalePullRequestTargetOutcome | GitHubInactivePullRequestTargetOutcome;
+
+export type GitHubChangedFileStatus =
+  | 'added'
+  | 'changed'
+  | 'copied'
+  | 'modified'
+  | 'removed'
+  | 'renamed'
+  | 'unchanged';
+
+export type GitHubChangedFilePatch =
+  | {
+      readonly kind: 'available';
+      readonly text: string;
+      readonly sizeBytes: number;
+    }
+  | { readonly kind: 'unavailable' }
+  | {
+      readonly kind: 'too_large';
+      readonly maxBytes: number;
+      readonly sizeBytes: number;
+    };
+
+export interface GitHubChangedFile {
+  readonly additions: number;
+  readonly changes: number;
+  readonly deletions: number;
+  readonly path: string;
+  readonly patch: GitHubChangedFilePatch;
+  readonly previousPath: string | null;
+  readonly sha: string | null;
+  readonly status: GitHubChangedFileStatus;
+}
+
+export interface GetGitHubPullRequestDiffInput {
+  readonly maxBytes: number;
+  readonly target: GitHubPullRequestAnalysisTarget;
+}
+
+export type GetGitHubPullRequestDiffOutcome =
+  | {
+      readonly kind: 'loaded';
+      readonly diff: string;
+      readonly pullRequest: GitHubPullRequestMetadata;
+      readonly sizeBytes: number;
+    }
+  | {
+      readonly kind: 'too_large';
+      readonly maxBytes: number;
+      readonly sizeBytes: number;
+    }
+  | GitHubPullRequestGuardOutcome;
+
+export interface ListGitHubPullRequestFilesInput {
+  readonly maxFiles: number;
+  readonly maxPatchBytes: number;
+  readonly target: GitHubPullRequestAnalysisTarget;
+}
+
+export type ListGitHubPullRequestFilesOutcome =
+  | {
+      readonly kind: 'complete';
+      readonly files: readonly GitHubChangedFile[];
+      readonly pullRequest: GitHubPullRequestMetadata;
+    }
+  | {
+      readonly kind: 'too_many_files';
+      readonly maxFiles: number;
+      readonly observedAtLeast: number;
+    }
+  | {
+      readonly kind: 'provider_truncated';
+      readonly observedFiles: 3_000;
+    }
+  | GitHubPullRequestGuardOutcome;
+
+export interface LoadGitHubRepositoryFileInput {
+  readonly maxBytes: number;
+  readonly path: string;
+  readonly status?: GitHubChangedFileStatus;
+  readonly target: GitHubPullRequestTarget;
+}
+
+export interface LoadCognitiveReviewConfigurationInput {
+  readonly maxBytes: number;
+  readonly target: GitHubPullRequestTarget;
+}
+
+export type GitHubRepositoryNonFileType =
+  'directory' | 'submodule' | 'symlink' | 'unknown';
+
+export type LoadGitHubRepositoryFileOutcome =
+  | {
+      readonly kind: 'loaded';
+      readonly blobSha: string;
+      readonly path: string;
+      readonly ref: string;
+      readonly sizeBytes: number;
+      readonly text: string;
+    }
+  | { readonly kind: 'missing'; readonly path: string; readonly ref: string }
+  | { readonly kind: 'removed'; readonly path: string; readonly ref: string }
+  | {
+      readonly kind: 'too_large';
+      readonly maxBytes: number;
+      readonly path: string;
+      readonly ref: string;
+      readonly sizeBytes: number;
+    }
+  | {
+      readonly kind: 'binary';
+      readonly path: string;
+      readonly ref: string;
+      readonly sizeBytes: number;
+    }
+  | {
+      readonly fileType: GitHubRepositoryNonFileType;
+      readonly kind: 'non_file';
+      readonly path: string;
+      readonly ref: string;
+    };
 
 export interface CognitiveReviewCheckRunIntent extends GitHubPullRequestTarget {
   readonly name: typeof COGNITIVE_REVIEW_CHECK_NAME;
@@ -162,6 +320,21 @@ export interface GitHubPullRequestCommentReference extends GitHubPullRequestTarg
   readonly disposition: 'created' | 'updated' | 'recovered';
 }
 
+export interface GitHubRepositoryReadClient {
+  getPullRequestDiff(
+    input: GetGitHubPullRequestDiffInput,
+  ): Promise<GetGitHubPullRequestDiffOutcome>;
+  listPullRequestFiles(
+    input: ListGitHubPullRequestFilesInput,
+  ): Promise<ListGitHubPullRequestFilesOutcome>;
+  loadCognitiveReviewConfiguration(
+    input: LoadCognitiveReviewConfigurationInput,
+  ): Promise<LoadGitHubRepositoryFileOutcome>;
+  loadRepositoryFile(
+    input: LoadGitHubRepositoryFileInput,
+  ): Promise<LoadGitHubRepositoryFileOutcome>;
+}
+
 export interface CognitiveReviewGitHubClient {
   createCheckRun(
     input: CreateCognitiveReviewCheckRunInput,
@@ -174,6 +347,15 @@ export interface CognitiveReviewGitHubClient {
   ): Promise<GitHubPullRequestCommentReference>;
 }
 
+export interface CognitiveReviewGitHubInstallationClient
+  extends CognitiveReviewGitHubClient, GitHubRepositoryReadClient {}
+
 export interface GitHubInstallationClientFactory {
   forInstallation(installationId: number): Promise<CognitiveReviewGitHubClient>;
+}
+
+export interface CognitiveReviewGitHubInstallationClientFactory extends GitHubInstallationClientFactory {
+  forInstallation(
+    installationId: number,
+  ): Promise<CognitiveReviewGitHubInstallationClient>;
 }

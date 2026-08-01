@@ -4,7 +4,7 @@ import { Module } from '@nestjs/common';
 import { ConfigModule, type ConfigType } from '@nestjs/config';
 import {
   createGitHubAppClientFactory,
-  type GitHubInstallationClientFactory,
+  type CognitiveReviewGitHubInstallationClientFactory,
 } from '@cognitive-review/github';
 
 import applicationConfig from '../configuration/namespaces/application.config';
@@ -47,7 +47,7 @@ export function createGithubCheckRunDispatcherOptions(
 
 export function createGithubInstallationClientFactory(
   configuration: ConfigType<typeof githubConfig>,
-): GitHubInstallationClientFactory {
+): CognitiveReviewGitHubInstallationClientFactory {
   return createGitHubAppClientFactory(
     {
       appId: configuration.appId,
@@ -91,5 +91,6 @@ export function createGithubInstallationClientFactory(
         createGithubCheckRunDispatcherOptions(configuration.url),
     },
   ],
+  exports: [GITHUB_INSTALLATION_CLIENT_FACTORY],
 })
 export class GithubCheckRunsModule {}

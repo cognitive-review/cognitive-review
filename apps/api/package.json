@@ -14,6 +14,7 @@
     "@cognitive-review/config": "workspace:*",
     "@cognitive-review/database": "workspace:*",
     "@cognitive-review/github": "workspace:*",
+    "@cognitive-review/repository-analysis": "workspace:*",
     "@nestjs/common": "^11.1.6",
     "@nestjs/config": "^4.0.4",
     "@nestjs/core": "^11.1.6",
