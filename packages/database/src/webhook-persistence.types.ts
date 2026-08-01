@@ -220,6 +220,9 @@ export type StalePullRequestReason =
   | 'GITHUB_UPDATED_AT_TIE_CONFLICT'
   | 'HEAD_TRANSITION_CONFLICT';
 
+export type PullRequestAuthorizationIgnoredReason =
+  'INSTALLATION_NOT_ACTIVE' | 'REPOSITORY_ACCESS_REVOKED';
+
 export type UpsertPullRequestOutcome =
   | {
       kind: PullRequestWriteDisposition;
@@ -247,6 +250,13 @@ export type PersistPullRequestWebhookOutcome =
       installation: GithubInstallation;
       repository: Repository;
       pullRequest: PullRequest;
+      delivery: WebhookDelivery;
+    }
+  | {
+      kind: 'ignored_unauthorized';
+      reason: PullRequestAuthorizationIgnoredReason;
+      installation: GithubInstallation;
+      repository: Repository | null;
       delivery: WebhookDelivery;
     };
 

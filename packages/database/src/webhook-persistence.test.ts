@@ -598,6 +598,154 @@ describe('pull request webhook transaction', () => {
     expect(repeated.delivery.status).toBe('PROCESSED');
   });
 
+  it.each(['SUSPENDED', 'DELETED'] as const)(
+    'ignores PR events when the installation is %s',
+    async (status) => {
+      const opened = await persistPullRequestEvent(
+        `delivery-${status.toLowerCase()}-opened`,
+        'opened',
+      );
+      await database.insert(quizzes).values({
+        repositoryId: opened.repository.id,
+        pullRequestNumber: opened.pullRequest.number,
+        baseSha: BASE_SHA,
+        headSha: FIRST_HEAD_SHA,
+        status: 'READY',
+        passingScore: 80,
+        questionCount: 5,
+        model: 'synthetic/model',
+      });
+
+      const statusChangedAt = new Date('2026-08-01T09:55:00.000Z');
+      const installationOutcome = await persistence.upsertGithubInstallation(
+        installation({
+          status,
+          githubUpdatedAt: statusChangedAt,
+        }),
+      );
+      expect(installationOutcome).toMatchObject({
+        kind: 'updated',
+        installation: { status },
+      });
+
+      const pullRequestsBefore = await database.select().from(pullRequests);
+      const jobsBefore = await database.select().from(backgroundJobs);
+      const quizzesBefore = await database.select().from(quizzes);
+      const githubDeliveryId = `delivery-${status.toLowerCase()}-sync`;
+      await beginDelivery(githubDeliveryId, 'synchronize');
+
+      const ignored = await persistence.persistPullRequestWebhook({
+        githubDeliveryId,
+        githubInstallationId: installation().githubInstallationId,
+        action: 'synchronize',
+        repository: repository(),
+        pullRequest: pullRequest({
+          headSha: SECOND_HEAD_SHA,
+          previousHeadSha: FIRST_HEAD_SHA,
+          githubUpdatedAt: new Date('2026-08-01T10:00:00.000Z'),
+        }),
+      });
+
+      expect(ignored).toMatchObject({
+        kind: 'ignored_unauthorized',
+        reason: 'INSTALLATION_NOT_ACTIVE',
+        installation: { status },
+        delivery: { status: 'IGNORED' },
+      });
+      expect(await database.select().from(pullRequests)).toEqual(
+        pullRequestsBefore,
+      );
+      expect(await database.select().from(backgroundJobs)).toEqual(jobsBefore);
+      expect(await database.select().from(quizzes)).toEqual(quizzesBefore);
+    },
+  );
+
+  it('ignores PR events when repository access is revoked', async () => {
+    const opened = await persistPullRequestEvent(
+      'delivery-revoked-opened',
+      'opened',
+    );
+    await database.insert(quizzes).values({
+      repositoryId: opened.repository.id,
+      pullRequestNumber: opened.pullRequest.number,
+      baseSha: BASE_SHA,
+      headSha: FIRST_HEAD_SHA,
+      status: 'READY',
+      passingScore: 80,
+      questionCount: 5,
+      model: 'synthetic/model',
+    });
+
+    const accessRevokedAt = new Date('2026-08-01T09:55:00.000Z');
+    await beginDelivery(
+      'delivery-revoked-access',
+      'removed',
+      'installation_repositories',
+    );
+    const revoked = await persistence.persistInstallationRepositoriesWebhook({
+      githubDeliveryId: 'delivery-revoked-access',
+      action: 'removed',
+      installation: installation({ githubUpdatedAt: accessRevokedAt }),
+      addedRepositories: [],
+      removedRepositories: [repositoryReference()],
+    });
+    expect(revoked).toMatchObject({
+      kind: 'processed',
+      repositoryOutcomes: [
+        {
+          requestedAccess: 'REVOKED',
+          repository: { accessRevokedAt },
+        },
+      ],
+    });
+
+    const pullRequestsBefore = await database.select().from(pullRequests);
+    const jobsBefore = await database.select().from(backgroundJobs);
+    const quizzesBefore = await database.select().from(quizzes);
+    const secondInstallation = installation({
+      githubInstallationId: 10_002n,
+      githubAccountId: 20_002n,
+      accountLogin: 'stale-owner',
+      githubUpdatedAt: new Date('2026-08-01T09:56:00.000Z'),
+    });
+    await persistence.upsertGithubInstallation(secondInstallation);
+    await beginDelivery('delivery-revoked-sync', 'synchronize');
+    const ignored = await persistence.persistPullRequestWebhook({
+      githubDeliveryId: 'delivery-revoked-sync',
+      githubInstallationId: secondInstallation.githubInstallationId,
+      action: 'synchronize',
+      repository: repository({
+        githubInstallationId: secondInstallation.githubInstallationId,
+        owner: 'stale-owner',
+        fullName: 'stale-owner/review-service',
+      }),
+      pullRequest: pullRequest({
+        headSha: SECOND_HEAD_SHA,
+        previousHeadSha: FIRST_HEAD_SHA,
+        githubUpdatedAt: new Date('2026-08-01T10:00:00.000Z'),
+      }),
+    });
+
+    expect(ignored).toMatchObject({
+      kind: 'ignored_unauthorized',
+      reason: 'REPOSITORY_ACCESS_REVOKED',
+      repository: { accessRevokedAt },
+      delivery: { status: 'IGNORED' },
+    });
+    expect(await database.select().from(pullRequests)).toEqual(
+      pullRequestsBefore,
+    );
+    expect(await database.select().from(backgroundJobs)).toEqual(jobsBefore);
+    expect(await database.select().from(quizzes)).toEqual(quizzesBefore);
+    const [persistedRepository] = await database.select().from(repositories);
+    expect(persistedRepository).toMatchObject({
+      githubInstallationId: installation().githubInstallationId,
+      owner: repository().owner,
+      fullName: repository().fullName,
+      accessRevokedAt,
+    });
+  });
+
   it('supersedes obsolete jobs and quizzes when a new head is persisted', async () => {
     const opened = await persistPullRequestEvent(
       'delivery-new-head-opened',

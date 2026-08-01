@@ -34,6 +34,7 @@ import {
   type PersistPullRequestWebhookInput,
   type PersistPullRequestWebhookOutcome,
   type PersistenceClock,
+  type PullRequestAuthorizationIgnoredReason,
   type ReconcileGenerateQuizJobInput,
   type RecordWebhookDeliveryInput,
   type RecordWebhookDeliveryOutcome,
@@ -727,6 +728,21 @@ async function upsertInstallationRepository<
 
 function repositoryAccessState(repository: Repository): RepositoryAccessState {
   return repository.accessRevokedAt === null ? 'ACTIVE' : 'REVOKED';
+}
+
+function pullRequestAuthorizationIgnoredReason(
+  installation: GithubInstallation,
+  repository: Repository | undefined,
+): PullRequestAuthorizationIgnoredReason | null {
+  if (installation.status !== 'ACTIVE') {
+    return 'INSTALLATION_NOT_ACTIVE';
+  }
+
+  if (repository !== undefined && repository.accessRevokedAt !== null) {
+    return 'REPOSITORY_ACCESS_REVOKED';
+  }
+
+  return null;
 }
 
 async function insertRepositoryAccess<TQueryResult extends PgQueryResultHKT>(
@@ -1818,6 +1834,27 @@ class DrizzleGithubWebhookPersistence<
         transaction,
         input.repository.githubRepositoryId,
       );
+
+      const authorizationIgnoredReason = pullRequestAuthorizationIgnoredReason(
+        installation,
+        repository,
+      );
+
+      if (authorizationIgnoredReason !== null) {
+        const delivery = await transitionWebhookDelivery(
+          transaction,
+          { githubDeliveryId: input.githubDeliveryId, to: 'IGNORED' },
+          now,
+        );
+
+        return {
+          kind: 'ignored_unauthorized',
+          reason: authorizationIgnoredReason,
+          installation,
+          repository: repository ?? null,
+          delivery,
+        };
+      }
 
       repository ??= await upsertInstallationRepository(
         transaction,
