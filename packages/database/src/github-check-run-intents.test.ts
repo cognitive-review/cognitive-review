@@ -27,6 +27,7 @@ const DETAILS_URL = 'https://app.cognitivereview.dev/q/synthetic-quiz';
 const NOW = new Date('2026-08-01T10:00:00.000Z');
 
 let currentTime = new Date(NOW);
+let clockReadCount = 0;
 let pglite: PGlite;
 let database: PgliteDatabase<typeof schema>;
 let persistence: GithubCheckRunIntentPersistence;
@@ -114,12 +115,18 @@ beforeAll(async () => {
   await applyMigrations(pglite);
   database = drizzle(pglite, { schema });
   persistence = createGithubCheckRunIntentPersistence(database, {
-    clock: { now: () => new Date(currentTime) },
+    clock: {
+      now: () => {
+        clockReadCount += 1;
+        return new Date(currentTime);
+      },
+    },
   });
 });
 
 beforeEach(async () => {
   currentTime = new Date(NOW);
+  clockReadCount = 0;
   await pglite.exec('TRUNCATE TABLE github_installations CASCADE');
   await database.insert(githubInstallations).values({
     githubInstallationId: 10_001n,
@@ -233,6 +240,47 @@ describe('GitHub Check Run intent persistence', () => {
     expect(fulfillError).toMatchObject({ code: 'INVALID_INPUT' });
     expect(fulfillError.issues.map((issue) => issue.path)).toContain(
       'detailsUrl',
+    );
+    expect(await database.select().from(githubCheckRuns)).toHaveLength(0);
+  });
+
+  it('uses a validated PostgreSQL clock by default', async () => {
+    const databaseClockPersistence =
+      createGithubCheckRunIntentPersistence(database);
+    await databaseClockPersistence.reserve({ intent: checkRunIntent() });
+
+    const claimed = await databaseClockPersistence.claim({
+      externalId: checkRunIntent().externalId,
+      claimantId: 'database-clock-worker',
+      leaseDurationSeconds: 60,
+    });
+
+    expect(claimed.kind).toBe('claimed');
+    if (claimed.kind === 'claimed') {
+      expect(
+        claimed.claim.leaseExpiresAt.getTime() -
+          claimed.intent.updatedAt.getTime(),
+      ).toBe(60_000);
+      expect(Number.isFinite(claimed.intent.updatedAt.getTime())).toBe(true);
+    }
+    expect(clockReadCount).toBe(0);
+  });
+
+  it('rejects an invalid injected clock without reserving an intent', async () => {
+    const invalidClockPersistence = createGithubCheckRunIntentPersistence(
+      database,
+      {
+        clock: { now: () => new Date(Number.NaN) },
+      },
+    );
+
+    const error = await capturePersistenceError(
+      invalidClockPersistence.reserve({ intent: checkRunIntent() }),
+    );
+
+    expect(error.code).toBe('PERSISTENCE_CONFLICT');
+    expect(error.message).toBe(
+      'The authoritative Check Run intent clock returned an invalid time',
     );
     expect(await database.select().from(githubCheckRuns)).toHaveLength(0);
   });
@@ -413,6 +461,137 @@ describe('GitHub Check Run intent persistence', () => {
 
     expect(outcome.kind).toBe('claim_lost');
     expect(outcome.intent.githubCheckRunId).toBeNull();
+  });
+
+  it('samples the fulfillment clock after a contended intent lock clears', async () => {
+    const reserved = await reserveIntent();
+    const claimed = await persistence.claim({
+      externalId: reserved.intent.externalId,
+      claimantId: 'worker-after-contention',
+      leaseDurationSeconds: 30,
+    });
+    if (claimed.kind !== 'claimed') {
+      throw new Error('Expected a claim');
+    }
+    const lockAcquired = createBarrier();
+    const releaseLock = createBarrier();
+    const blocker = database.transaction(async (transaction) => {
+      await transaction
+        .select()
+        .from(githubCheckRuns)
+        .where(eq(githubCheckRuns.externalId, reserved.intent.externalId))
+        .for('update');
+      lockAcquired.release();
+      await releaseLock.wait;
+    });
+    await lockAcquired.wait;
+    const readsBeforeFulfill = clockReadCount;
+
+    const pendingFulfill = persistence.fulfill({
+      claim: claimed.claim,
+      githubCheckRunId: 70_001,
+      detailsUrl: DETAILS_URL,
+    });
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    expect(clockReadCount).toBe(readsBeforeFulfill);
+
+    currentTime = new Date('2026-08-01T10:00:31.000Z');
+    releaseLock.release();
+    await blocker;
+    const outcome = await pendingFulfill;
+    const [intent] = await database.select().from(githubCheckRuns);
+
+    expect(outcome.kind).toBe('claim_lost');
+    expect(clockReadCount).toBe(readsBeforeFulfill + 1);
+    expect(intent).toMatchObject({
+      githubCheckRunId: null,
+      leaseOwner: claimed.claim.claimantId,
+      claimGeneration: claimed.claim.generation,
+    });
+  });
+
+  it('refuses fulfillment when the pull request head changes after claim', async () => {
+    await reserveIntent();
+    const claimed = await persistence.claim({
+      externalId: checkRunIntent().externalId,
+      claimantId: 'worker-a',
+      leaseDurationSeconds: 60,
+    });
+    if (claimed.kind !== 'claimed') {
+      throw new Error('Expected a claim');
+    }
+    await database
+      .update(pullRequests)
+      .set({ headSha: STALE_HEAD_SHA })
+      .where(eq(pullRequests.githubPullRequestId, 40_001n));
+    const readsBeforeFulfill = clockReadCount;
+
+    const error = await capturePersistenceError(
+      persistence.fulfill({
+        claim: claimed.claim,
+        githubCheckRunId: 70_001,
+        detailsUrl: DETAILS_URL,
+      }),
+    );
+    const [intent] = await database.select().from(githubCheckRuns);
+
+    expect(error.code).toBe('STALE_PULL_REQUEST_HEAD');
+    expect(clockReadCount).toBe(readsBeforeFulfill);
+    expect(intent).toMatchObject({
+      githubCheckRunId: null,
+      leaseOwner: claimed.claim.claimantId,
+      claimGeneration: claimed.claim.generation,
+    });
+  });
+
+  it('refuses fulfillment after installation suspension or access revocation', async () => {
+    await reserveIntent();
+    const claimed = await persistence.claim({
+      externalId: checkRunIntent().externalId,
+      claimantId: 'worker-a',
+      leaseDurationSeconds: 60,
+    });
+    if (claimed.kind !== 'claimed') {
+      throw new Error('Expected a claim');
+    }
+    await database
+      .update(githubInstallations)
+      .set({ status: 'SUSPENDED' })
+      .where(eq(githubInstallations.githubInstallationId, 10_001n));
+    const readsBeforeFulfill = clockReadCount;
+
+    const inactiveError = await capturePersistenceError(
+      persistence.fulfill({
+        claim: claimed.claim,
+        githubCheckRunId: 70_001,
+        detailsUrl: DETAILS_URL,
+      }),
+    );
+    await database
+      .update(githubInstallations)
+      .set({ status: 'ACTIVE' })
+      .where(eq(githubInstallations.githubInstallationId, 10_001n));
+    await database
+      .update(repositories)
+      .set({ accessRevokedAt: NOW })
+      .where(eq(repositories.githubRepositoryId, 30_001n));
+    const revokedError = await capturePersistenceError(
+      persistence.fulfill({
+        claim: claimed.claim,
+        githubCheckRunId: 70_002,
+        detailsUrl: DETAILS_URL,
+      }),
+    );
+    const [intent] = await database.select().from(githubCheckRuns);
+
+    expect(inactiveError.code).toBe('INSTALLATION_NOT_ACTIVE');
+    expect(revokedError.code).toBe('REPOSITORY_ACCESS_REVOKED');
+    expect(clockReadCount).toBe(readsBeforeFulfill);
+    expect(intent).toMatchObject({
+      githubCheckRunId: null,
+      leaseOwner: claimed.claim.claimantId,
+      claimGeneration: claimed.claim.generation,
+    });
   });
 
   it('fences a stale claimant after expired-lease recovery', async () => {

@@ -136,9 +136,10 @@ const fulfillInputSchema: z.ZodType<FulfillGithubCheckRunIntentInput> = z
   })
   .strict();
 
-const systemClock: GithubCheckRunIntentClock = {
-  now: () => new Date(),
-};
+const databaseTimestampSchema = z.preprocess(
+  (value) => (typeof value === 'string' ? new Date(value) : value),
+  z.date(),
+);
 
 function parseInput<T>(schema: z.ZodType<T>, value: unknown): T {
   const result = schema.safeParse(value);
@@ -160,15 +161,28 @@ function parseInput<T>(schema: z.ZodType<T>, value: unknown): T {
   );
 }
 
-function clockNow(clock: GithubCheckRunIntentClock): Date {
-  const now = clock.now();
-  if (!Number.isFinite(now.getTime())) {
+async function clockNow<TQueryResult extends PgQueryResultHKT>(
+  database: CheckRunIntentDatabase<TQueryResult>,
+  clock: GithubCheckRunIntentClock | undefined,
+): Promise<Date> {
+  const value =
+    clock === undefined
+      ? (
+          await database
+            .select({
+              now: sql<unknown>`clock_timestamp()`,
+            })
+            .from(sql`(values (1)) as "lease_clock_source"`)
+        )[0]?.now
+      : clock.now();
+  const parsed = databaseTimestampSchema.safeParse(value);
+  if (!parsed.success || !Number.isFinite(parsed.data.getTime())) {
     throw new GithubCheckRunIntentPersistenceError(
       'PERSISTENCE_CONFLICT',
-      'The Check Run intent clock returned an invalid time',
+      'The authoritative Check Run intent clock returned an invalid time',
     );
   }
-  return new Date(now);
+  return new Date(parsed.data.getTime());
 }
 
 function hasDatabaseCode(
@@ -341,12 +355,107 @@ function assertCurrentHead(
   );
 }
 
+interface LockedCheckRunIntentContext {
+  readonly repository: Repository;
+  readonly pullRequest: PullRequest;
+  readonly intent: GithubCheckRun;
+}
+
+async function lockAuthorizedIntentContext<
+  TQueryResult extends PgQueryResultHKT,
+>(
+  database: CheckRunIntentDatabase<TQueryResult>,
+  externalId: string,
+): Promise<LockedCheckRunIntentContext> {
+  const observedIntent = await requireIntentByExternalId(database, externalId);
+  const observedRepository = await database.query.repositories.findFirst({
+    where: eq(repositories.id, observedIntent.repositoryId),
+  });
+  if (observedRepository === undefined) {
+    throw new GithubCheckRunIntentPersistenceError(
+      'REPOSITORY_NOT_FOUND',
+      'The Check Run intent repository no longer exists',
+    );
+  }
+
+  const installation = await findInstallationForShare(
+    database,
+    observedRepository.githubInstallationId,
+  );
+  const repository = await findRepositoryByIdForShare(
+    database,
+    observedIntent.repositoryId,
+  );
+  const pullRequest = await findPullRequestForShare(
+    database,
+    observedIntent.repositoryId,
+    observedIntent.pullRequestNumber,
+  );
+  const intent = await findIntentByExternalIdForUpdate(database, externalId);
+
+  if (installation?.status !== 'ACTIVE') {
+    throw new GithubCheckRunIntentPersistenceError(
+      'INSTALLATION_NOT_ACTIVE',
+      'The GitHub App installation is not active',
+    );
+  }
+  if (repository === undefined) {
+    throw new GithubCheckRunIntentPersistenceError(
+      'REPOSITORY_NOT_FOUND',
+      'The Check Run intent repository no longer exists',
+    );
+  }
+  if (repository.accessRevokedAt !== null) {
+    throw new GithubCheckRunIntentPersistenceError(
+      'REPOSITORY_ACCESS_REVOKED',
+      'The repository is not currently accessible to the GitHub App',
+    );
+  }
+  if (
+    repository.githubInstallationId !== observedRepository.githubInstallationId
+  ) {
+    throw new GithubCheckRunIntentPersistenceError(
+      'PERSISTENCE_CONFLICT',
+      'The Check Run intent repository installation changed while locking',
+    );
+  }
+  if (pullRequest === undefined) {
+    throw new GithubCheckRunIntentPersistenceError(
+      'PULL_REQUEST_NOT_FOUND',
+      'The Check Run intent pull request no longer exists',
+    );
+  }
+  if (intent === undefined) {
+    throw new GithubCheckRunIntentPersistenceError(
+      'INTENT_NOT_FOUND',
+      'The GitHub Check Run intent was not reserved',
+    );
+  }
+  if (
+    intent.repositoryId !== repository.id ||
+    intent.pullRequestNumber !== pullRequest.number
+  ) {
+    throw new GithubCheckRunIntentPersistenceError(
+      'PERSISTENCE_CONFLICT',
+      'The immutable Check Run intent identity changed while locking',
+    );
+  }
+  if (pullRequest.headSha !== intent.headSha) {
+    throw new GithubCheckRunIntentPersistenceError(
+      'STALE_PULL_REQUEST_HEAD',
+      'The GitHub Check Run intent head is no longer current',
+    );
+  }
+
+  return { repository, pullRequest, intent };
+}
+
 class DrizzleGithubCheckRunIntentPersistence<
   TQueryResult extends PgQueryResultHKT,
 > implements GithubCheckRunIntentPersistence {
   constructor(
     private readonly database: CheckRunIntentDatabase<TQueryResult>,
-    private readonly clock: GithubCheckRunIntentClock,
+    private readonly clock: GithubCheckRunIntentClock | undefined,
   ) {}
 
   async reserve(
@@ -402,7 +511,7 @@ class DrizzleGithubCheckRunIntentPersistence<
       }
       assertIntentIdentity(input.intent, repository, pullRequest);
       assertCurrentHead(input.intent, pullRequest);
-      const now = clockNow(this.clock);
+      const now = await clockNow(transaction, this.clock);
 
       const [reserved] = await transaction
         .insert(githubCheckRuns)
@@ -449,93 +558,13 @@ class DrizzleGithubCheckRunIntentPersistence<
     const input = parseInput(claimInputSchema, value);
 
     return this.database.transaction(async (transaction) => {
-      const observedIntent = await requireIntentByExternalId(
-        transaction,
-        input.externalId,
-      );
-      const observedRepository = await transaction.query.repositories.findFirst(
-        {
-          where: eq(repositories.id, observedIntent.repositoryId),
-        },
-      );
-      if (observedRepository === undefined) {
-        throw new GithubCheckRunIntentPersistenceError(
-          'REPOSITORY_NOT_FOUND',
-          'The Check Run intent repository no longer exists',
-        );
-      }
-
-      const installation = await findInstallationForShare(
-        transaction,
-        observedRepository.githubInstallationId,
-      );
-      const repository = await findRepositoryByIdForShare(
-        transaction,
-        observedIntent.repositoryId,
-      );
-      const pullRequest = await findPullRequestForShare(
-        transaction,
-        observedIntent.repositoryId,
-        observedIntent.pullRequestNumber,
-      );
-      const intent = await findIntentByExternalIdForUpdate(
-        transaction,
-        input.externalId,
-      );
-
-      if (installation?.status !== 'ACTIVE') {
-        throw new GithubCheckRunIntentPersistenceError(
-          'INSTALLATION_NOT_ACTIVE',
-          'The GitHub App installation is not active',
-        );
-      }
-      if (repository?.accessRevokedAt !== null) {
-        throw new GithubCheckRunIntentPersistenceError(
-          'REPOSITORY_ACCESS_REVOKED',
-          'The repository is not currently accessible to the GitHub App',
-        );
-      }
-      if (
-        repository.githubInstallationId !==
-        observedRepository.githubInstallationId
-      ) {
-        throw new GithubCheckRunIntentPersistenceError(
-          'PERSISTENCE_CONFLICT',
-          'The Check Run intent repository installation changed during claim',
-        );
-      }
-      if (pullRequest === undefined) {
-        throw new GithubCheckRunIntentPersistenceError(
-          'PULL_REQUEST_NOT_FOUND',
-          'The Check Run intent pull request no longer exists',
-        );
-      }
-      if (intent === undefined) {
-        throw new GithubCheckRunIntentPersistenceError(
-          'INTENT_NOT_FOUND',
-          'The GitHub Check Run intent was not reserved',
-        );
-      }
-      if (
-        intent.repositoryId !== repository.id ||
-        intent.pullRequestNumber !== pullRequest.number
-      ) {
-        throw new GithubCheckRunIntentPersistenceError(
-          'PERSISTENCE_CONFLICT',
-          'The immutable Check Run intent identity changed during claim',
-        );
-      }
-      if (pullRequest.headSha !== intent.headSha) {
-        throw new GithubCheckRunIntentPersistenceError(
-          'STALE_PULL_REQUEST_HEAD',
-          'The GitHub Check Run intent head is no longer current',
-        );
-      }
+      const { repository, pullRequest, intent } =
+        await lockAuthorizedIntentContext(transaction, input.externalId);
       if (intent.githubCheckRunId !== null) {
         return { kind: 'already_fulfilled', intent };
       }
 
-      const now = clockNow(this.clock);
+      const now = await clockNow(transaction, this.clock);
       const leaseExpiresAt = new Date(
         now.getTime() + input.leaseDurationSeconds * 1_000,
       );
@@ -593,32 +622,67 @@ class DrizzleGithubCheckRunIntentPersistence<
     value: FulfillGithubCheckRunIntentInput,
   ): Promise<FulfillGithubCheckRunIntentOutcome> {
     const input = parseInput(fulfillInputSchema, value);
-    const now = clockNow(this.clock);
-    let fulfilled: GithubCheckRun | undefined;
+
     try {
-      [fulfilled] = await this.database
-        .update(githubCheckRuns)
-        .set({
-          githubCheckRunId: BigInt(input.githubCheckRunId),
-          status: 'in_progress',
-          detailsUrl: input.detailsUrl,
-          title: GENERATING_TITLE,
-          summary: GENERATING_SUMMARY,
-          startedAt: now,
-          leaseOwner: null,
-          leaseExpiresAt: null,
-          updatedAt: now,
-        })
-        .where(
-          and(
-            eq(githubCheckRuns.externalId, input.claim.externalId),
-            isNull(githubCheckRuns.githubCheckRunId),
-            eq(githubCheckRuns.leaseOwner, input.claim.claimantId),
-            eq(githubCheckRuns.claimGeneration, input.claim.generation),
-            gt(githubCheckRuns.leaseExpiresAt, now),
-          ),
-        )
-        .returning();
+      return await this.database.transaction(async (transaction) => {
+        const { repository, pullRequest, intent } =
+          await lockAuthorizedIntentContext(
+            transaction,
+            input.claim.externalId,
+          );
+        const githubCheckRunId = BigInt(input.githubCheckRunId);
+
+        if (intent.githubCheckRunId !== null) {
+          return intent.githubCheckRunId === githubCheckRunId
+            ? { kind: 'already_fulfilled', intent }
+            : { kind: 'claim_lost', intent };
+        }
+        if (
+          intent.leaseOwner !== input.claim.claimantId ||
+          intent.claimGeneration !== input.claim.generation
+        ) {
+          return { kind: 'claim_lost', intent };
+        }
+
+        const now = await clockNow(transaction, this.clock);
+        if (
+          intent.leaseExpiresAt === null ||
+          intent.leaseExpiresAt.getTime() <= now.getTime()
+        ) {
+          return { kind: 'claim_lost', intent };
+        }
+
+        const [fulfilled] = await transaction
+          .update(githubCheckRuns)
+          .set({
+            githubCheckRunId,
+            status: 'in_progress',
+            detailsUrl: input.detailsUrl,
+            title: GENERATING_TITLE,
+            summary: GENERATING_SUMMARY,
+            startedAt: now,
+            leaseOwner: null,
+            leaseExpiresAt: null,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(githubCheckRuns.externalId, input.claim.externalId),
+              eq(githubCheckRuns.repositoryId, repository.id),
+              eq(githubCheckRuns.pullRequestNumber, pullRequest.number),
+              eq(githubCheckRuns.headSha, pullRequest.headSha),
+              isNull(githubCheckRuns.githubCheckRunId),
+              eq(githubCheckRuns.leaseOwner, input.claim.claimantId),
+              eq(githubCheckRuns.claimGeneration, input.claim.generation),
+              gt(githubCheckRuns.leaseExpiresAt, now),
+            ),
+          )
+          .returning();
+
+        return fulfilled === undefined
+          ? { kind: 'claim_lost', intent }
+          : { kind: 'fulfilled', intent: fulfilled };
+      });
     } catch (error: unknown) {
       if (hasDatabaseCode(error, '23505')) {
         throw new GithubCheckRunIntentPersistenceError(
@@ -628,19 +692,6 @@ class DrizzleGithubCheckRunIntentPersistence<
       }
       throw error;
     }
-
-    if (fulfilled !== undefined) {
-      return { kind: 'fulfilled', intent: fulfilled };
-    }
-
-    const intent = await requireIntentByExternalId(
-      this.database,
-      input.claim.externalId,
-    );
-    if (intent.githubCheckRunId === BigInt(input.githubCheckRunId)) {
-      return { kind: 'already_fulfilled', intent };
-    }
-    return { kind: 'claim_lost', intent };
   }
 }
 
@@ -654,8 +705,5 @@ export function createGithubCheckRunIntentPersistence<
   database: CheckRunIntentDatabase<TQueryResult>,
   options: CreateGithubCheckRunIntentPersistenceOptions = {},
 ): GithubCheckRunIntentPersistence {
-  return new DrizzleGithubCheckRunIntentPersistence(
-    database,
-    options.clock ?? systemClock,
-  );
+  return new DrizzleGithubCheckRunIntentPersistence(database, options.clock);
 }
