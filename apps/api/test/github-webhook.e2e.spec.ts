@@ -33,7 +33,7 @@ import {
 } from './github-webhook.fixtures';
 
 const configuration = {
-  appId: '1',
+  appId: 1,
   clientId: 'synthetic-client',
   clientSecret: 'synthetic-client-secret',
   privateKey: 'synthetic-private-key',
