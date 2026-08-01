@@ -93,7 +93,7 @@ function createPersistence() {
     kind: 'recorded',
     status: 'RECEIVED',
   });
-  persistence.transitionWebhookDelivery.mockResolvedValue();
+  persistence.transitionWebhookDelivery.mockResolvedValue({ attemptCount: 1 });
   persistence.persistInstallationWebhook.mockResolvedValue({
     kind: 'processed',
   });

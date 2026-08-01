@@ -41,6 +41,7 @@ import {
   type RepositoryAccessMutationOutcome,
   type RepositoryAccessState,
   type StalePullRequestReason,
+  StaleWebhookDeliveryClaimError,
   type UpsertGithubInstallationOutcome,
   type UpsertPullRequestOutcome,
   type WebhookDeliveryTransitionInput,
@@ -69,6 +70,7 @@ const shaSchema = z
   );
 const githubDeliveryIdSchema = z.string().trim().min(1).max(64);
 const shortMetadataSchema = z.string().trim().min(1).max(255);
+const webhookAttemptCountSchema = z.number().int().positive();
 const processingLeaseDurationMsSchema = z.number().int().positive();
 
 export const DEFAULT_WEBHOOK_PROCESSING_LEASE_DURATION_MS = 5 * 60 * 1_000;
@@ -93,12 +95,14 @@ const webhookDeliveryTransitionInputSchema: z.ZodType<WebhookDeliveryTransitionI
     z
       .object({
         githubDeliveryId: githubDeliveryIdSchema,
+        expectedAttemptCount: webhookAttemptCountSchema,
         to: z.enum(['PROCESSED', 'IGNORED']),
       })
       .strict(),
     z
       .object({
         githubDeliveryId: githubDeliveryIdSchema,
+        expectedAttemptCount: webhookAttemptCountSchema,
         to: z.literal('FAILED'),
         safeErrorMessage: z.string().trim().min(1).max(8_192),
       })
@@ -228,6 +232,7 @@ const persistInstallationWebhookInputSchema: z.ZodType<PersistInstallationWebhoo
   z
     .object({
       githubDeliveryId: githubDeliveryIdSchema,
+      expectedAttemptCount: webhookAttemptCountSchema,
       installation: githubInstallationInputSchema,
       repositories: z.array(githubRepositoryReferenceInputSchema),
     })
@@ -237,6 +242,7 @@ const persistInstallationRepositoriesWebhookInputSchema: z.ZodType<PersistInstal
   z
     .object({
       githubDeliveryId: githubDeliveryIdSchema,
+      expectedAttemptCount: webhookAttemptCountSchema,
       action: z.enum(['added', 'removed']),
       installation: githubInstallationInputSchema,
       addedRepositories: z.array(githubRepositoryReferenceInputSchema),
@@ -265,6 +271,7 @@ const persistPullRequestWebhookInputSchema: z.ZodType<PersistPullRequestWebhookI
   z
     .object({
       githubDeliveryId: githubDeliveryIdSchema,
+      expectedAttemptCount: webhookAttemptCountSchema,
       githubInstallationId: githubIdSchema,
       action: relevantPullRequestActionSchema,
       repository: githubRepositoryInputSchema,
@@ -388,6 +395,59 @@ async function requireDelivery<TQueryResult extends PgQueryResultHKT>(
   );
 }
 
+function assertExpectedProcessingClaim(
+  delivery: WebhookDelivery,
+  githubDeliveryId: string,
+  expectedAttemptCount: number,
+  requestedStatus: WebhookDelivery['status'],
+): void {
+  if (delivery.status !== 'PROCESSING') {
+    throw new InvalidWebhookDeliveryTransitionError(
+      githubDeliveryId,
+      delivery.status,
+      requestedStatus,
+    );
+  }
+
+  if (delivery.attemptCount !== expectedAttemptCount) {
+    throw new StaleWebhookDeliveryClaimError(
+      githubDeliveryId,
+      delivery.attemptCount,
+      expectedAttemptCount,
+    );
+  }
+}
+
+async function requireProcessingClaimForUpdate<
+  TQueryResult extends PgQueryResultHKT,
+>(
+  database: WebhookDatabase<TQueryResult>,
+  githubDeliveryId: string,
+  expectedAttemptCount: number,
+): Promise<WebhookDelivery> {
+  const [delivery] = await database
+    .select()
+    .from(webhookDeliveries)
+    .where(eq(webhookDeliveries.githubDeliveryId, githubDeliveryId))
+    .limit(1)
+    .for('update');
+
+  if (delivery === undefined) {
+    throw new WebhookPersistenceError(
+      'WEBHOOK_DELIVERY_NOT_FOUND',
+      `Webhook delivery ${githubDeliveryId} was not recorded`,
+    );
+  }
+
+  assertExpectedProcessingClaim(
+    delivery,
+    githubDeliveryId,
+    expectedAttemptCount,
+    'PROCESSED',
+  );
+  return delivery;
+}
+
 async function transitionWebhookDelivery<TQueryResult extends PgQueryResultHKT>(
   database: WebhookDatabase<TQueryResult>,
   input: WebhookDeliveryTransitionInput,
@@ -435,6 +495,7 @@ async function transitionWebhookDelivery<TQueryResult extends PgQueryResultHKT>(
         and(
           eq(webhookDeliveries.githubDeliveryId, input.githubDeliveryId),
           eq(webhookDeliveries.status, 'PROCESSING'),
+          eq(webhookDeliveries.attemptCount, input.expectedAttemptCount),
         ),
       )
       .returning();
@@ -451,6 +512,7 @@ async function transitionWebhookDelivery<TQueryResult extends PgQueryResultHKT>(
         and(
           eq(webhookDeliveries.githubDeliveryId, input.githubDeliveryId),
           eq(webhookDeliveries.status, 'PROCESSING'),
+          eq(webhookDeliveries.attemptCount, input.expectedAttemptCount),
         ),
       )
       .returning();
@@ -461,6 +523,17 @@ async function transitionWebhookDelivery<TQueryResult extends PgQueryResultHKT>(
   }
 
   const current = await requireDelivery(database, input.githubDeliveryId);
+  if (
+    input.to !== 'PROCESSING' &&
+    current.status === 'PROCESSING' &&
+    current.attemptCount !== input.expectedAttemptCount
+  ) {
+    throw new StaleWebhookDeliveryClaimError(
+      input.githubDeliveryId,
+      current.attemptCount,
+      input.expectedAttemptCount,
+    );
+  }
   throw new InvalidWebhookDeliveryTransitionError(
     input.githubDeliveryId,
     current.status,
@@ -1627,17 +1700,11 @@ class DrizzleGithubWebhookPersistence<
     const now = this.clock.now();
 
     return this.database.transaction(async (transaction) => {
-      const currentDelivery = await requireDelivery(
+      await requireProcessingClaimForUpdate(
         transaction,
         input.githubDeliveryId,
+        input.expectedAttemptCount,
       );
-      if (currentDelivery.status !== 'PROCESSING') {
-        throw new InvalidWebhookDeliveryTransitionError(
-          input.githubDeliveryId,
-          currentDelivery.status,
-          'PROCESSED',
-        );
-      }
 
       const installationOutcome = await persistGithubInstallationTransition(
         transaction,
@@ -1647,7 +1714,11 @@ class DrizzleGithubWebhookPersistence<
       if (installationOutcome.kind === 'ignored_stale') {
         const delivery = await transitionWebhookDelivery(
           transaction,
-          { githubDeliveryId: input.githubDeliveryId, to: 'IGNORED' },
+          {
+            githubDeliveryId: input.githubDeliveryId,
+            expectedAttemptCount: input.expectedAttemptCount,
+            to: 'IGNORED',
+          },
           now,
         );
 
@@ -1686,7 +1757,11 @@ class DrizzleGithubWebhookPersistence<
       ) {
         const delivery = await transitionWebhookDelivery(
           transaction,
-          { githubDeliveryId: input.githubDeliveryId, to: 'IGNORED' },
+          {
+            githubDeliveryId: input.githubDeliveryId,
+            expectedAttemptCount: input.expectedAttemptCount,
+            to: 'IGNORED',
+          },
           now,
         );
 
@@ -1701,7 +1776,11 @@ class DrizzleGithubWebhookPersistence<
 
       const delivery = await transitionWebhookDelivery(
         transaction,
-        { githubDeliveryId: input.githubDeliveryId, to: 'PROCESSED' },
+        {
+          githubDeliveryId: input.githubDeliveryId,
+          expectedAttemptCount: input.expectedAttemptCount,
+          to: 'PROCESSED',
+        },
         now,
       );
 
@@ -1725,17 +1804,11 @@ class DrizzleGithubWebhookPersistence<
     const now = this.clock.now();
 
     return this.database.transaction(async (transaction) => {
-      const currentDelivery = await requireDelivery(
+      await requireProcessingClaimForUpdate(
         transaction,
         input.githubDeliveryId,
+        input.expectedAttemptCount,
       );
-      if (currentDelivery.status !== 'PROCESSING') {
-        throw new InvalidWebhookDeliveryTransitionError(
-          input.githubDeliveryId,
-          currentDelivery.status,
-          'PROCESSED',
-        );
-      }
 
       const installationOutcome = await persistGithubInstallationTransition(
         transaction,
@@ -1745,7 +1818,11 @@ class DrizzleGithubWebhookPersistence<
       if (installationOutcome.kind === 'ignored_stale') {
         const delivery = await transitionWebhookDelivery(
           transaction,
-          { githubDeliveryId: input.githubDeliveryId, to: 'IGNORED' },
+          {
+            githubDeliveryId: input.githubDeliveryId,
+            expectedAttemptCount: input.expectedAttemptCount,
+            to: 'IGNORED',
+          },
           now,
         );
 
@@ -1797,7 +1874,11 @@ class DrizzleGithubWebhookPersistence<
       ) {
         const delivery = await transitionWebhookDelivery(
           transaction,
-          { githubDeliveryId: input.githubDeliveryId, to: 'IGNORED' },
+          {
+            githubDeliveryId: input.githubDeliveryId,
+            expectedAttemptCount: input.expectedAttemptCount,
+            to: 'IGNORED',
+          },
           now,
         );
 
@@ -1812,7 +1893,11 @@ class DrizzleGithubWebhookPersistence<
 
       const delivery = await transitionWebhookDelivery(
         transaction,
-        { githubDeliveryId: input.githubDeliveryId, to: 'PROCESSED' },
+        {
+          githubDeliveryId: input.githubDeliveryId,
+          expectedAttemptCount: input.expectedAttemptCount,
+          to: 'PROCESSED',
+        },
         now,
       );
 
@@ -1833,17 +1918,11 @@ class DrizzleGithubWebhookPersistence<
     const now = this.clock.now();
 
     return this.database.transaction(async (transaction) => {
-      const currentDelivery = await requireDelivery(
+      await requireProcessingClaimForUpdate(
         transaction,
         input.githubDeliveryId,
+        input.expectedAttemptCount,
       );
-      if (currentDelivery.status !== 'PROCESSING') {
-        throw new InvalidWebhookDeliveryTransitionError(
-          input.githubDeliveryId,
-          currentDelivery.status,
-          'PROCESSED',
-        );
-      }
 
       const installation = await requireInstallationForUpdate(
         transaction,
@@ -1862,7 +1941,11 @@ class DrizzleGithubWebhookPersistence<
       if (authorizationIgnoredReason !== null) {
         const delivery = await transitionWebhookDelivery(
           transaction,
-          { githubDeliveryId: input.githubDeliveryId, to: 'IGNORED' },
+          {
+            githubDeliveryId: input.githubDeliveryId,
+            expectedAttemptCount: input.expectedAttemptCount,
+            to: 'IGNORED',
+          },
           now,
         );
 
@@ -1891,7 +1974,11 @@ class DrizzleGithubWebhookPersistence<
       if (pullRequestOutcome.kind === 'ignored_stale') {
         const delivery = await transitionWebhookDelivery(
           transaction,
-          { githubDeliveryId: input.githubDeliveryId, to: 'IGNORED' },
+          {
+            githubDeliveryId: input.githubDeliveryId,
+            expectedAttemptCount: input.expectedAttemptCount,
+            to: 'IGNORED',
+          },
           now,
         );
 
@@ -1924,7 +2011,11 @@ class DrizzleGithubWebhookPersistence<
       );
       const delivery = await transitionWebhookDelivery(
         transaction,
-        { githubDeliveryId: input.githubDeliveryId, to: 'PROCESSED' },
+        {
+          githubDeliveryId: input.githubDeliveryId,
+          expectedAttemptCount: input.expectedAttemptCount,
+          to: 'PROCESSED',
+        },
         now,
       );
 

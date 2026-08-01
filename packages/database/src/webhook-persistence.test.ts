@@ -18,6 +18,7 @@ import {
 import { createGithubWebhookPersistence } from './webhook-persistence.js';
 import {
   InvalidWebhookDeliveryTransitionError,
+  StaleWebhookDeliveryClaimError,
   WebhookPersistenceError,
   type GithubInstallationInput,
   type GithubPullRequestInput,
@@ -26,6 +27,7 @@ import {
   type GithubWebhookPersistence,
   type PersistPullRequestWebhookOutcome,
   type RelevantPullRequestAction,
+  type WebhookDeliveryTransitionInput,
 } from './webhook-persistence.types.js';
 
 const FIRST_HEAD_SHA = 'a'.repeat(40);
@@ -112,16 +114,64 @@ async function beginDelivery(
   githubDeliveryId: string,
   action = 'opened',
   event = 'pull_request',
-): Promise<void> {
+): Promise<number> {
   await persistence.recordWebhookDelivery({
     githubDeliveryId,
     event,
     action,
   });
-  await persistence.transitionWebhookDelivery({
+  const delivery = await persistence.transitionWebhookDelivery({
     githubDeliveryId,
     to: 'PROCESSING',
   });
+  return delivery.attemptCount;
+}
+
+async function reclaimExpiredDelivery(
+  githubDeliveryId: string,
+  action = 'opened',
+  event = 'pull_request',
+): Promise<{
+  readonly expiredAttemptCount: number;
+  readonly reclaimedAttemptCount: number;
+}> {
+  const expiredAttemptCount = await beginDelivery(
+    githubDeliveryId,
+    action,
+    event,
+  );
+  currentTime = new Date(currentTime.getTime() + 60_000);
+  const reclaimed = await persistence.transitionWebhookDelivery({
+    githubDeliveryId,
+    to: 'PROCESSING',
+  });
+
+  return {
+    expiredAttemptCount,
+    reclaimedAttemptCount: reclaimed.attemptCount,
+  };
+}
+
+type TerminalWebhookDeliveryStatus = Exclude<
+  WebhookDeliveryTransitionInput['to'],
+  'PROCESSING'
+>;
+
+function terminalTransition(
+  githubDeliveryId: string,
+  expectedAttemptCount: number,
+  to: TerminalWebhookDeliveryStatus,
+): WebhookDeliveryTransitionInput {
+  if (to === 'FAILED') {
+    return {
+      githubDeliveryId,
+      expectedAttemptCount,
+      to,
+      safeErrorMessage: 'synthetic fenced worker failure',
+    };
+  }
+
+  return { githubDeliveryId, expectedAttemptCount, to };
 }
 
 async function persistPullRequestEvent(
@@ -130,9 +180,10 @@ async function persistPullRequestEvent(
   pullRequestInput: GithubPullRequestInput = pullRequest(),
 ): Promise<Extract<PersistPullRequestWebhookOutcome, { kind: 'processed' }>> {
   await persistence.upsertGithubInstallation(installation());
-  await beginDelivery(githubDeliveryId, action);
+  const expectedAttemptCount = await beginDelivery(githubDeliveryId, action);
   const outcome = await persistence.persistPullRequestWebhook({
     githubDeliveryId,
+    expectedAttemptCount,
     githubInstallationId: installation().githubInstallationId,
     action,
     repository: repository(),
@@ -237,6 +288,7 @@ describe('webhook delivery persistence', () => {
 
     const failed = await persistence.transitionWebhookDelivery({
       githubDeliveryId,
+      expectedAttemptCount: firstAttempt.attemptCount,
       to: 'FAILED',
       safeErrorMessage: 'synthetic transient persistence failure',
     });
@@ -253,6 +305,7 @@ describe('webhook delivery persistence', () => {
 
     const processed = await persistence.transitionWebhookDelivery({
       githubDeliveryId,
+      expectedAttemptCount: retry.attemptCount,
       to: 'PROCESSED',
     });
     expect(processed.processedAt).toEqual(currentTime);
@@ -260,15 +313,20 @@ describe('webhook delivery persistence', () => {
     await expect(
       persistence.transitionWebhookDelivery({
         githubDeliveryId,
+        expectedAttemptCount: retry.attemptCount,
         to: 'FAILED',
         safeErrorMessage: 'must not overwrite a terminal outcome',
       }),
     ).rejects.toBeInstanceOf(InvalidWebhookDeliveryTransitionError);
 
     const ignoredDeliveryId = 'delivery-ignored-1';
-    await beginDelivery(ignoredDeliveryId, 'unsupported_action');
+    const ignoredAttemptCount = await beginDelivery(
+      ignoredDeliveryId,
+      'unsupported_action',
+    );
     const ignored = await persistence.transitionWebhookDelivery({
       githubDeliveryId: ignoredDeliveryId,
+      expectedAttemptCount: ignoredAttemptCount,
       to: 'IGNORED',
     });
     expect(ignored).toMatchObject({
@@ -342,12 +400,176 @@ describe('webhook delivery persistence', () => {
     });
   });
 
+  it.each(['FAILED', 'IGNORED', 'PROCESSED'] as const)(
+    'fences an expired worker from a $to terminal transition',
+    async (to) => {
+      const githubDeliveryId = `delivery-stale-${to.toLowerCase()}-1`;
+      const { expiredAttemptCount, reclaimedAttemptCount } =
+        await reclaimExpiredDelivery(githubDeliveryId);
+
+      await expect(
+        persistence.transitionWebhookDelivery(
+          terminalTransition(githubDeliveryId, expiredAttemptCount, to),
+        ),
+      ).rejects.toBeInstanceOf(StaleWebhookDeliveryClaimError);
+
+      const [stillClaimed] = await database
+        .select()
+        .from(webhookDeliveries)
+        .where(eq(webhookDeliveries.githubDeliveryId, githubDeliveryId));
+      expect(stillClaimed).toMatchObject({
+        status: 'PROCESSING',
+        attemptCount: reclaimedAttemptCount,
+        lastError: null,
+        processedAt: null,
+      });
+
+      const completed = await persistence.transitionWebhookDelivery({
+        githubDeliveryId,
+        expectedAttemptCount: reclaimedAttemptCount,
+        to: 'PROCESSED',
+      });
+      expect(completed).toMatchObject({
+        status: 'PROCESSED',
+        attemptCount: reclaimedAttemptCount,
+      });
+    },
+  );
+
+  it('fences stale generations from every atomic webhook persistence path', async () => {
+    const installationDeliveryId = 'delivery-stale-installation-persist-1';
+    const installationClaim = await reclaimExpiredDelivery(
+      installationDeliveryId,
+      'created',
+      'installation',
+    );
+    const installationInput = {
+      githubDeliveryId: installationDeliveryId,
+      installation: installation(),
+      repositories: [],
+    } as const;
+
+    await expect(
+      persistence.persistInstallationWebhook({
+        ...installationInput,
+        expectedAttemptCount: installationClaim.expiredAttemptCount,
+      }),
+    ).rejects.toBeInstanceOf(StaleWebhookDeliveryClaimError);
+    expect(await database.select().from(githubInstallations)).toHaveLength(0);
+
+    const persistedInstallation = await persistence.persistInstallationWebhook({
+      ...installationInput,
+      expectedAttemptCount: installationClaim.reclaimedAttemptCount,
+    });
+    expect(persistedInstallation).toMatchObject({
+      kind: 'processed',
+      delivery: {
+        status: 'PROCESSED',
+        attemptCount: installationClaim.reclaimedAttemptCount,
+      },
+    });
+
+    const pullRequestDeliveryId = 'delivery-stale-pull-request-persist-1';
+    const pullRequestClaim = await reclaimExpiredDelivery(
+      pullRequestDeliveryId,
+    );
+    const pullRequestInput = {
+      githubDeliveryId: pullRequestDeliveryId,
+      githubInstallationId: installation().githubInstallationId,
+      action: 'opened',
+      repository: repository(),
+      pullRequest: pullRequest(),
+    } as const;
+
+    await expect(
+      persistence.persistPullRequestWebhook({
+        ...pullRequestInput,
+        expectedAttemptCount: pullRequestClaim.expiredAttemptCount,
+      }),
+    ).rejects.toBeInstanceOf(StaleWebhookDeliveryClaimError);
+    expect(await database.select().from(repositories)).toHaveLength(0);
+    expect(await database.select().from(pullRequests)).toHaveLength(0);
+    expect(await database.select().from(backgroundJobs)).toHaveLength(0);
+
+    const persistedPullRequest = await persistence.persistPullRequestWebhook({
+      ...pullRequestInput,
+      expectedAttemptCount: pullRequestClaim.reclaimedAttemptCount,
+    });
+    expect(persistedPullRequest).toMatchObject({
+      kind: 'processed',
+      delivery: {
+        status: 'PROCESSED',
+        attemptCount: pullRequestClaim.reclaimedAttemptCount,
+      },
+    });
+
+    const repositoriesDeliveryId =
+      'delivery-stale-installation-repositories-persist-1';
+    const repositoriesClaim = await reclaimExpiredDelivery(
+      repositoriesDeliveryId,
+      'removed',
+      'installation_repositories',
+    );
+    const accessUpdatedAt = new Date(currentTime);
+    const repositoriesInput = {
+      githubDeliveryId: repositoriesDeliveryId,
+      action: 'removed',
+      installation: installation({ githubUpdatedAt: accessUpdatedAt }),
+      addedRepositories: [],
+      removedRepositories: [repositoryReference()],
+    } as const;
+
+    await expect(
+      persistence.persistInstallationRepositoriesWebhook({
+        ...repositoriesInput,
+        expectedAttemptCount: repositoriesClaim.expiredAttemptCount,
+      }),
+    ).rejects.toBeInstanceOf(StaleWebhookDeliveryClaimError);
+    const [activeRepository] = await database.select().from(repositories);
+    expect(activeRepository?.accessRevokedAt).toBeNull();
+
+    const persistedRepositories =
+      await persistence.persistInstallationRepositoriesWebhook({
+        ...repositoriesInput,
+        expectedAttemptCount: repositoriesClaim.reclaimedAttemptCount,
+      });
+    expect(persistedRepositories).toMatchObject({
+      kind: 'processed',
+      delivery: {
+        status: 'PROCESSED',
+        attemptCount: repositoriesClaim.reclaimedAttemptCount,
+      },
+      repositoryOutcomes: [
+        { repository: { accessRevokedAt: accessUpdatedAt } },
+      ],
+    });
+  });
+
   it('rejects an invalid processing lease duration at the validated factory boundary', () => {
     expect(() =>
       createGithubWebhookPersistence(database, {
         processingLeaseDurationMs: 0,
       }),
     ).toThrowError(WebhookPersistenceError);
+  });
+
+  it('Zod-validates the expected claim generation before a terminal write', async () => {
+    const githubDeliveryId = 'delivery-invalid-claim-generation-1';
+    await beginDelivery(githubDeliveryId);
+
+    await expect(
+      persistence.transitionWebhookDelivery({
+        githubDeliveryId,
+        expectedAttemptCount: 0,
+        to: 'PROCESSED',
+      }),
+    ).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+
+    const [delivery] = await database
+      .select()
+      .from(webhookDeliveries)
+      .where(eq(webhookDeliveries.githubDeliveryId, githubDeliveryId));
+    expect(delivery).toMatchObject({ status: 'PROCESSING', attemptCount: 1 });
   });
 });
 
@@ -435,13 +657,14 @@ describe('normalized GitHub entity upserts', () => {
 
 describe('installation repository access', () => {
   it('persists installation-created repositories, revokes removals, and restores additions', async () => {
-    await beginDelivery(
+    const createdAttemptCount = await beginDelivery(
       'delivery-installation-created',
       'created',
       'installation',
     );
     const created = await persistence.persistInstallationWebhook({
       githubDeliveryId: 'delivery-installation-created',
+      expectedAttemptCount: createdAttemptCount,
       installation: installation(),
       repositories: [repositoryReference()],
     });
@@ -463,13 +686,14 @@ describe('installation repository access', () => {
 
     currentTime = new Date('2026-08-01T10:10:00.000Z');
     const removedGithubUpdatedAt = new Date('2026-08-01T10:09:00.000Z');
-    await beginDelivery(
+    const removedAttemptCount = await beginDelivery(
       'delivery-installation-repository-removed',
       'removed',
       'installation_repositories',
     );
     const removed = await persistence.persistInstallationRepositoriesWebhook({
       githubDeliveryId: 'delivery-installation-repository-removed',
+      expectedAttemptCount: removedAttemptCount,
       action: 'removed',
       installation: installation({
         githubUpdatedAt: removedGithubUpdatedAt,
@@ -518,7 +742,7 @@ describe('installation repository access', () => {
     });
 
     currentTime = new Date('2026-08-01T10:12:00.000Z');
-    await beginDelivery(
+    const delayedAddAttemptCount = await beginDelivery(
       'delivery-installation-repository-delayed-add',
       'added',
       'installation_repositories',
@@ -526,6 +750,7 @@ describe('installation repository access', () => {
     const delayedAdd = await persistence.persistInstallationRepositoriesWebhook(
       {
         githubDeliveryId: 'delivery-installation-repository-delayed-add',
+        expectedAttemptCount: delayedAddAttemptCount,
         action: 'added',
         installation: installation({
           githubUpdatedAt: new Date('2026-08-01T10:05:00.000Z'),
@@ -543,13 +768,14 @@ describe('installation repository access', () => {
 
     currentTime = new Date('2026-08-01T10:15:00.000Z');
     const addedGithubUpdatedAt = new Date('2026-08-01T10:14:00.000Z');
-    await beginDelivery(
+    const addedAttemptCount = await beginDelivery(
       'delivery-installation-repository-added',
       'added',
       'installation_repositories',
     );
     const added = await persistence.persistInstallationRepositoriesWebhook({
       githubDeliveryId: 'delivery-installation-repository-added',
+      expectedAttemptCount: addedAttemptCount,
       action: 'added',
       installation: installation({
         githubUpdatedAt: addedGithubUpdatedAt,
@@ -582,25 +808,27 @@ describe('installation repository access', () => {
   });
 
   it('keeps a newer deleted installation terminal when an older active event arrives', async () => {
-    await beginDelivery(
+    const activeAttemptCount = await beginDelivery(
       'delivery-installation-active',
       'created',
       'installation',
     );
     await persistence.persistInstallationWebhook({
       githubDeliveryId: 'delivery-installation-active',
+      expectedAttemptCount: activeAttemptCount,
       installation: installation(),
       repositories: [],
     });
 
     const deletedGithubUpdatedAt = new Date('2026-08-01T11:00:00.000Z');
-    await beginDelivery(
+    const deletedAttemptCount = await beginDelivery(
       'delivery-installation-deleted',
       'deleted',
       'installation',
     );
     const deleted = await persistence.persistInstallationWebhook({
       githubDeliveryId: 'delivery-installation-deleted',
+      expectedAttemptCount: deletedAttemptCount,
       installation: installation({
         status: 'DELETED',
         githubUpdatedAt: deletedGithubUpdatedAt,
@@ -615,13 +843,14 @@ describe('installation repository access', () => {
       },
     });
 
-    await beginDelivery(
+    const delayedActiveAttemptCount = await beginDelivery(
       'delivery-installation-delayed-active',
       'unsuspend',
       'installation',
     );
     const delayedActive = await persistence.persistInstallationWebhook({
       githubDeliveryId: 'delivery-installation-delayed-active',
+      expectedAttemptCount: delayedActiveAttemptCount,
       installation: installation({
         status: 'ACTIVE',
         githubUpdatedAt: new Date('2026-08-01T10:30:00.000Z'),
@@ -706,10 +935,14 @@ describe('pull request webhook transaction', () => {
       const jobsBefore = await database.select().from(backgroundJobs);
       const quizzesBefore = await database.select().from(quizzes);
       const githubDeliveryId = `delivery-${status.toLowerCase()}-sync`;
-      await beginDelivery(githubDeliveryId, 'synchronize');
+      const expectedAttemptCount = await beginDelivery(
+        githubDeliveryId,
+        'synchronize',
+      );
 
       const ignored = await persistence.persistPullRequestWebhook({
         githubDeliveryId,
+        expectedAttemptCount,
         githubInstallationId: installation().githubInstallationId,
         action: 'synchronize',
         repository: repository(),
@@ -751,13 +984,14 @@ describe('pull request webhook transaction', () => {
     });
 
     const accessRevokedAt = new Date('2026-08-01T09:55:00.000Z');
-    await beginDelivery(
+    const revokeAttemptCount = await beginDelivery(
       'delivery-revoked-access',
       'removed',
       'installation_repositories',
     );
     const revoked = await persistence.persistInstallationRepositoriesWebhook({
       githubDeliveryId: 'delivery-revoked-access',
+      expectedAttemptCount: revokeAttemptCount,
       action: 'removed',
       installation: installation({ githubUpdatedAt: accessRevokedAt }),
       addedRepositories: [],
@@ -783,9 +1017,13 @@ describe('pull request webhook transaction', () => {
       githubUpdatedAt: new Date('2026-08-01T09:56:00.000Z'),
     });
     await persistence.upsertGithubInstallation(secondInstallation);
-    await beginDelivery('delivery-revoked-sync', 'synchronize');
+    const ignoredAttemptCount = await beginDelivery(
+      'delivery-revoked-sync',
+      'synchronize',
+    );
     const ignored = await persistence.persistPullRequestWebhook({
       githubDeliveryId: 'delivery-revoked-sync',
+      expectedAttemptCount: ignoredAttemptCount,
       githubInstallationId: secondInstallation.githubInstallationId,
       action: 'synchronize',
       repository: repository({
@@ -933,9 +1171,13 @@ describe('pull request webhook transaction', () => {
     });
 
     currentTime = new Date('2026-08-01T10:05:00.000Z');
-    await beginDelivery('delivery-order-delayed-stale-a', 'synchronize');
+    const staleAttemptCount = await beginDelivery(
+      'delivery-order-delayed-stale-a',
+      'synchronize',
+    );
     const stale = await persistence.persistPullRequestWebhook({
       githubDeliveryId: 'delivery-order-delayed-stale-a',
+      expectedAttemptCount: staleAttemptCount,
       githubInstallationId: installation().githubInstallationId,
       action: 'synchronize',
       repository: repository(),
@@ -956,9 +1198,13 @@ describe('pull request webhook transaction', () => {
       },
     });
 
-    await beginDelivery('delivery-order-conflicting-transition', 'synchronize');
+    const conflictingAttemptCount = await beginDelivery(
+      'delivery-order-conflicting-transition',
+      'synchronize',
+    );
     const conflicting = await persistence.persistPullRequestWebhook({
       githubDeliveryId: 'delivery-order-conflicting-transition',
+      expectedAttemptCount: conflictingAttemptCount,
       githubInstallationId: installation().githubInstallationId,
       action: 'synchronize',
       repository: repository(),
@@ -974,9 +1220,13 @@ describe('pull request webhook transaction', () => {
       delivery: { status: 'IGNORED' },
     });
 
-    await beginDelivery('delivery-order-delayed-ready', 'ready_for_review');
+    const delayedLifecycleAttemptCount = await beginDelivery(
+      'delivery-order-delayed-ready',
+      'ready_for_review',
+    );
     const delayedLifecycle = await persistence.persistPullRequestWebhook({
       githubDeliveryId: 'delivery-order-delayed-ready',
+      expectedAttemptCount: delayedLifecycleAttemptCount,
       githubInstallationId: installation().githubInstallationId,
       action: 'ready_for_review',
       repository: repository(),
@@ -1118,6 +1368,7 @@ describe('pull request webhook transaction', () => {
     await expect(
       persistence.persistPullRequestWebhook({
         githubDeliveryId,
+        expectedAttemptCount: 1,
         githubInstallationId: installation().githubInstallationId,
         action: 'opened',
         repository: repository(),
@@ -1134,11 +1385,12 @@ describe('pull request webhook transaction', () => {
 
   it('requires the payload installation ID to reference persisted account metadata', async () => {
     const githubDeliveryId = 'delivery-missing-installation';
-    await beginDelivery(githubDeliveryId);
+    const expectedAttemptCount = await beginDelivery(githubDeliveryId);
 
     await expect(
       persistence.persistPullRequestWebhook({
         githubDeliveryId,
+        expectedAttemptCount,
         githubInstallationId: installation().githubInstallationId,
         action: 'opened',
         repository: repository(),

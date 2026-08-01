@@ -67,7 +67,7 @@ interface EventMetadata {
 }
 
 type ClaimOutcome =
-  | { readonly kind: 'claimed' }
+  | { readonly attemptCount: number; readonly kind: 'claimed' }
   | {
       readonly kind: 'duplicate';
       readonly reason: 'processing' | 'terminal';
@@ -284,11 +284,14 @@ export class GithubWebhookService {
     }
 
     try {
-      const acknowledgement = await this.processClaimed(result);
+      const acknowledgement = await this.processClaimed(
+        result,
+        claim.attemptCount,
+      );
       this.logAcknowledgement(metadata, acknowledgement);
       return acknowledgement;
     } catch (error: unknown) {
-      await this.markFailed(metadata.deliveryId);
+      await this.markFailed(metadata.deliveryId, claim.attemptCount);
 
       if (error instanceof GithubWebhookApplicationError) {
         throw error;
@@ -365,11 +368,14 @@ export class GithubWebhookService {
     }
 
     try {
-      await this.persistence.transitionWebhookDelivery({
+      const claimedDelivery = await this.persistence.transitionWebhookDelivery({
         githubDeliveryId: metadata.deliveryId,
         to: 'PROCESSING',
       });
-      return { kind: 'claimed' };
+      return {
+        kind: 'claimed',
+        attemptCount: claimedDelivery.attemptCount,
+      };
     } catch (error: unknown) {
       if (error instanceof InvalidWebhookDeliveryTransitionError) {
         const reason = duplicateReason(error.currentStatus);
@@ -385,9 +391,10 @@ export class GithubWebhookService {
 
   private async processClaimed(
     result: GitHubWebhookResult,
+    expectedAttemptCount: number,
   ): Promise<GithubWebhookAcknowledgement> {
     if (result.disposition === 'ignored') {
-      await this.ignoreDelivery(result.deliveryId);
+      await this.ignoreDelivery(result.deliveryId, expectedAttemptCount);
       return {
         status: 'accepted',
         deliveryId: result.deliveryId,
@@ -396,17 +403,23 @@ export class GithubWebhookService {
       };
     }
 
-    return this.processEvent(result.deliveryId, result.webhook);
+    return this.processEvent(
+      result.deliveryId,
+      expectedAttemptCount,
+      result.webhook,
+    );
   }
 
   private async processEvent(
     deliveryId: string,
+    expectedAttemptCount: number,
     webhook: GitHubWebhookEvent,
   ): Promise<GithubWebhookAcknowledgement> {
     switch (webhook.event) {
       case 'installation': {
         const input = {
           githubDeliveryId: deliveryId,
+          expectedAttemptCount,
           installation: mapInstallation(webhook.installation, webhook.action),
           repositories: webhook.repositories.map(mapRepositoryReference),
         };
@@ -422,6 +435,7 @@ export class GithubWebhookService {
       case 'installation_repositories': {
         const input = {
           githubDeliveryId: deliveryId,
+          expectedAttemptCount,
           action: webhook.action,
           installation: mapInstallationSnapshot(webhook.installation),
           addedRepositories: webhook.addedRepositories.map(
@@ -443,6 +457,7 @@ export class GithubWebhookService {
       case 'pull_request': {
         const input = {
           githubDeliveryId: deliveryId,
+          expectedAttemptCount,
           githubInstallationId: toGithubId(webhook.installationId),
           action: webhook.action,
           repository: mapRepository(webhook.repository, webhook.installationId),
@@ -462,16 +477,20 @@ export class GithubWebhookService {
           : this.ignored(deliveryId, outcome.kind);
       }
       case 'pull_request_review':
-        await this.ignoreDelivery(deliveryId);
+        await this.ignoreDelivery(deliveryId, expectedAttemptCount);
         return this.ignored(deliveryId, REVIEW_PERSISTENCE_DEFERRED_REASON);
     }
   }
 
-  private async ignoreDelivery(deliveryId: string): Promise<void> {
+  private async ignoreDelivery(
+    deliveryId: string,
+    expectedAttemptCount: number,
+  ): Promise<void> {
     await this.runPersistence(
       deliveryId,
       this.persistence.transitionWebhookDelivery({
         githubDeliveryId: deliveryId,
+        expectedAttemptCount,
         to: 'IGNORED',
       }),
     );
@@ -489,10 +508,14 @@ export class GithubWebhookService {
     }
   }
 
-  private async markFailed(deliveryId: string): Promise<void> {
+  private async markFailed(
+    deliveryId: string,
+    expectedAttemptCount: number,
+  ): Promise<void> {
     try {
       await this.persistence.transitionWebhookDelivery({
         githubDeliveryId: deliveryId,
+        expectedAttemptCount,
         to: 'FAILED',
         safeErrorMessage: SAFE_PROCESSING_FAILURE_MESSAGE,
       });

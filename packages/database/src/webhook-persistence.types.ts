@@ -37,10 +37,12 @@ export type WebhookDeliveryTransitionInput =
     }
   | {
       githubDeliveryId: string;
+      expectedAttemptCount: number;
       to: 'PROCESSED' | 'IGNORED';
     }
   | {
       githubDeliveryId: string;
+      expectedAttemptCount: number;
       to: 'FAILED';
       safeErrorMessage: string;
     };
@@ -95,6 +97,7 @@ export interface GithubPullRequestInput {
 
 export interface PersistInstallationWebhookInput {
   githubDeliveryId: string;
+  expectedAttemptCount: number;
   installation: GithubInstallationInput;
   repositories: readonly GithubRepositoryReferenceInput[];
 }
@@ -103,6 +106,7 @@ export type InstallationRepositoriesAction = 'added' | 'removed';
 
 export interface PersistInstallationRepositoriesWebhookInput {
   githubDeliveryId: string;
+  expectedAttemptCount: number;
   action: InstallationRepositoriesAction;
   installation: GithubInstallationInput;
   addedRepositories: readonly GithubRepositoryReferenceInput[];
@@ -111,6 +115,7 @@ export interface PersistInstallationRepositoriesWebhookInput {
 
 export interface PersistPullRequestWebhookInput {
   githubDeliveryId: string;
+  expectedAttemptCount: number;
   githubInstallationId: bigint;
   action: RelevantPullRequestAction;
   repository: GithubRepositoryInput;
@@ -306,6 +311,7 @@ export type WebhookPersistenceErrorCode =
   | 'INVALID_INPUT'
   | 'WEBHOOK_DELIVERY_NOT_FOUND'
   | 'INVALID_WEBHOOK_DELIVERY_TRANSITION'
+  | 'STALE_WEBHOOK_DELIVERY_CLAIM'
   | 'GITHUB_INSTALLATION_NOT_FOUND'
   | 'REPOSITORY_NOT_FOUND'
   | 'PULL_REQUEST_NOT_FOUND'
@@ -342,5 +348,24 @@ export class InvalidWebhookDeliveryTransitionError extends WebhookPersistenceErr
     this.name = 'InvalidWebhookDeliveryTransitionError';
     this.currentStatus = currentStatus;
     this.requestedStatus = requestedStatus;
+  }
+}
+
+export class StaleWebhookDeliveryClaimError extends WebhookPersistenceError {
+  readonly currentAttemptCount: number;
+  readonly expectedAttemptCount: number;
+
+  constructor(
+    githubDeliveryId: string,
+    currentAttemptCount: number,
+    expectedAttemptCount: number,
+  ) {
+    super(
+      'STALE_WEBHOOK_DELIVERY_CLAIM',
+      `Webhook delivery ${githubDeliveryId} is claimed by attempt ${String(currentAttemptCount)}, not ${String(expectedAttemptCount)}`,
+    );
+    this.name = 'StaleWebhookDeliveryClaimError';
+    this.currentAttemptCount = currentAttemptCount;
+    this.expectedAttemptCount = expectedAttemptCount;
   }
 }

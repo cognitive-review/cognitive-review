@@ -26,7 +26,7 @@ export interface GithubWebhookPersistencePort {
 
   transitionWebhookDelivery(
     input: WebhookDeliveryTransitionInput,
-  ): Promise<void>;
+  ): Promise<{ readonly attemptCount: number }>;
 
   persistInstallationWebhook(
     input: PersistInstallationWebhookInput,

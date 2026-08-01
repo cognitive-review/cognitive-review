@@ -28,8 +28,9 @@ export class DatabaseGithubWebhookPersistenceAdapter implements GithubWebhookPer
     input: Parameters<
       GithubWebhookPersistencePort['transitionWebhookDelivery']
     >[0],
-  ): Promise<void> {
-    await this.persistence.transitionWebhookDelivery(input);
+  ): Promise<{ readonly attemptCount: number }> {
+    const delivery = await this.persistence.transitionWebhookDelivery(input);
+    return { attemptCount: delivery.attemptCount };
   }
 
   async persistInstallationWebhook(

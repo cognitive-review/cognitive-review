@@ -1,5 +1,6 @@
 import {
   InvalidWebhookDeliveryTransitionError,
+  StaleWebhookDeliveryClaimError,
   WebhookPersistenceError,
   type PersistInstallationRepositoriesWebhookInput,
   type PersistInstallationWebhookInput,
@@ -52,7 +53,7 @@ function createPersistence() {
       [RecordWebhookDeliveryInput]
     >(),
     transitionWebhookDelivery: jest.fn<
-      Promise<void>,
+      Promise<{ attemptCount: number }>,
       [WebhookDeliveryTransitionInput]
     >(),
     persistInstallationWebhook: jest.fn<
@@ -75,7 +76,7 @@ function createPersistence() {
     kind: 'recorded',
     status: 'RECEIVED',
   });
-  persistence.transitionWebhookDelivery.mockResolvedValue();
+  persistence.transitionWebhookDelivery.mockResolvedValue({ attemptCount: 1 });
   persistence.persistInstallationWebhook.mockResolvedValue({
     kind: 'processed',
   });
@@ -121,6 +122,7 @@ describe('GithubWebhookService', () => {
 
       expect(persistence.persistPullRequestWebhook).toHaveBeenCalledWith({
         githubDeliveryId: DELIVERY_ID,
+        expectedAttemptCount: 1,
         githubInstallationId: 30_001n,
         action,
         repository: {
@@ -176,6 +178,7 @@ describe('GithubWebhookService', () => {
 
       expect(persistence.persistInstallationWebhook).toHaveBeenCalledWith({
         githubDeliveryId: DELIVERY_ID,
+        expectedAttemptCount: 1,
         installation: {
           githubInstallationId: 30_001n,
           githubAccountId: 20_001n,
@@ -219,6 +222,7 @@ describe('GithubWebhookService', () => {
       persistence.persistInstallationRepositoriesWebhook.mock.calls[0]?.[0];
     expect(input).toBeDefined();
     expect(input?.githubDeliveryId).toBe(DELIVERY_ID);
+    expect(input?.expectedAttemptCount).toBe(1);
     expect(input?.action).toBe('added');
     expect(input?.installation).toMatchObject({
       githubInstallationId: 30_001n,
@@ -339,7 +343,13 @@ describe('GithubWebhookService', () => {
       });
       expect(persistence.transitionWebhookDelivery.mock.calls).toEqual([
         [{ githubDeliveryId: DELIVERY_ID, to: 'PROCESSING' }],
-        [{ githubDeliveryId: DELIVERY_ID, to: 'IGNORED' }],
+        [
+          {
+            githubDeliveryId: DELIVERY_ID,
+            expectedAttemptCount: 1,
+            to: 'IGNORED',
+          },
+        ],
       ]);
     },
   );
@@ -401,6 +411,9 @@ describe('GithubWebhookService', () => {
       kind: 'already_seen',
       status: 'PROCESSING',
     });
+    persistence.transitionWebhookDelivery.mockResolvedValue({
+      attemptCount: 2,
+    });
     const service = new GithubWebhookService(
       parser,
       persistence,
@@ -415,6 +428,9 @@ describe('GithubWebhookService', () => {
       to: 'PROCESSING',
     });
     expect(persistence.persistPullRequestWebhook).toHaveBeenCalledTimes(1);
+    expect(persistence.persistPullRequestWebhook).toHaveBeenCalledWith(
+      expect.objectContaining({ expectedAttemptCount: 2 }),
+    );
   });
 
   it('reclaims and processes a FAILED delivery retry', async () => {
@@ -423,6 +439,9 @@ describe('GithubWebhookService', () => {
       kind: 'already_seen',
       status: 'FAILED',
     });
+    persistence.transitionWebhookDelivery.mockResolvedValue({
+      attemptCount: 2,
+    });
     const service = new GithubWebhookService(
       parser,
       persistence,
@@ -437,6 +456,9 @@ describe('GithubWebhookService', () => {
       to: 'PROCESSING',
     });
     expect(persistence.persistPullRequestWebhook).toHaveBeenCalledTimes(1);
+    expect(persistence.persistPullRequestWebhook).toHaveBeenCalledWith(
+      expect.objectContaining({ expectedAttemptCount: 2 }),
+    );
   });
 
   it.each(['submitted', 'dismissed'] as const)(
@@ -462,6 +484,7 @@ describe('GithubWebhookService', () => {
       expect(persistence.persistPullRequestWebhook).not.toHaveBeenCalled();
       expect(persistence.transitionWebhookDelivery).toHaveBeenLastCalledWith({
         githubDeliveryId: DELIVERY_ID,
+        expectedAttemptCount: 1,
         to: 'IGNORED',
       });
     },
@@ -512,9 +535,51 @@ describe('GithubWebhookService', () => {
     );
     expect(persistence.transitionWebhookDelivery).toHaveBeenLastCalledWith({
       githubDeliveryId: DELIVERY_ID,
+      expectedAttemptCount: 1,
       to: 'FAILED',
       safeErrorMessage: 'GitHub webhook processing failed; retry is safe',
     });
+  });
+
+  it('uses the reclaimed generation to fence both processing and markFailed', async () => {
+    const persistence = createPersistence();
+    persistence.recordWebhookDelivery.mockResolvedValue({
+      kind: 'already_seen',
+      status: 'PROCESSING',
+    });
+    persistence.transitionWebhookDelivery
+      .mockResolvedValueOnce({ attemptCount: 2 })
+      .mockRejectedValueOnce(
+        new StaleWebhookDeliveryClaimError(DELIVERY_ID, 3, 2),
+      );
+    persistence.persistPullRequestWebhook.mockRejectedValue(
+      new StaleWebhookDeliveryClaimError(DELIVERY_ID, 3, 2),
+    );
+    const service = new GithubWebhookService(
+      parser,
+      persistence,
+      configuration,
+    );
+
+    await expect(
+      request(service, 'pull_request', pullRequestPayload()),
+    ).rejects.toMatchObject({
+      code: 'GITHUB_WEBHOOK_PERSISTENCE_UNAVAILABLE',
+    });
+    expect(persistence.persistPullRequestWebhook).toHaveBeenCalledWith(
+      expect.objectContaining({ expectedAttemptCount: 2 }),
+    );
+    expect(persistence.transitionWebhookDelivery.mock.calls).toEqual([
+      [{ githubDeliveryId: DELIVERY_ID, to: 'PROCESSING' }],
+      [
+        {
+          githubDeliveryId: DELIVERY_ID,
+          expectedAttemptCount: 2,
+          to: 'FAILED',
+          safeErrorMessage: 'GitHub webhook processing failed; retry is safe',
+        },
+      ],
+    ]);
   });
 
   it.each(['ignored_stale', 'ignored_unauthorized'] as const)(
